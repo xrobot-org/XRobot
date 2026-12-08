@@ -157,8 +157,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -n "${XR_APT_PACKAGES//[[:space:]]/}" ]]; then
-            read -r -d '' -a pkgs < <(printf '%s\0' "$XR_APT_PACKAGES") || true
+          IFS=$' \t\n\r' read -r -d '' -a pkgs < <(printf '%s\0' "$XR_APT_PACKAGES")
+          if (( ${#pkgs[@]} > 0 )); then
             apt-get update
             apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi

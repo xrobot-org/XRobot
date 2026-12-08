@@ -104,6 +104,24 @@ class SharedModuleWorkflow(TempDirTestCase):
         self.assertIn("-DCMAKE_BUILD_TYPE=${{ inputs.build-type }}", cmake)
         self.assertTrue(cmake.rstrip().endswith("${{ inputs.cmake-options }}"))
 
+    def test_install_build_dependencies_drops_libgpiod_and_passes_apt_packages_via_env(self):
+        """安装依赖步骤不再安装 libgpiod-dev，且 apt-packages 通过环境变量传入。
+        The dependency install step no longer installs libgpiod-dev and receives
+        apt-packages through the environment.
+        """
+        workflow_text = (REPOSITORY / ".github/workflows/module-ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("libgpiod", workflow_text)
+        shared = yaml.safe_load(workflow_text)
+        install = next(
+            s
+            for s in shared["jobs"]["build"]["steps"]
+            if s.get("name") == "Install build dependencies"
+        )
+        self.assertEqual(install["env"]["XR_APT_PACKAGES"], "${{ inputs.apt-packages }}")
+        run_script = str(install.get("run", ""))
+        self.assertNotIn("${{", run_script)
+        self.assertNotIn("libgpiod", run_script)
+
 
 class ModuleCiPreparation(CliMixin, UpstreamTestCase):
     """工作流的准备脚本在本地仓库上运行。
