@@ -1,0 +1,66 @@
+# Shared MSPM0 BSP CI: delegates to .github/workflows/bsp-ci.yml with TI MSPM0 defaults.
+# The calling job must grant `permissions: contents: write` so releases can publish artifacts.
+# A BSP calls it with
+#   uses: xrobot-org/XRobot/.github/workflows/bsp-mspm0-ci.yml@v1
+#   with:
+#     project: mspm0_minidb48
+name: XRobot MSPM0 BSP CI
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: CMake project name of the BSP, which is the base name of the ELF
+        type: string
+        required: true
+      configs:
+        description: Robot configurations to build, one per line; default is User/xrobot.yaml
+        type: string
+        default: default
+      config-dir:
+        description: Folder of the robot configurations, relative to the BSP root
+        type: string
+        default: User/RobotConfig
+      presets:
+        description: CMake presets to configure and build, one per line
+        type: string
+        default: |
+          release
+          debug
+      release-configs:
+        description: Configurations published on a release, one per line; empty publishes every configuration but default, or default when it is the only one
+        type: string
+        default: ''
+      image:
+        description: Build container image
+        type: string
+        default: ghcr.io/xrobot-org/docker-image-mspm0:main
+      canary-preset:
+        description: CMake preset for the scheduled LibXR-master canary; empty uses the first preset
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  bsp:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/bsp-ci.yml
+    with:
+      project: ${{ inputs.project }}
+      image: ${{ inputs.image }}
+      configs: ${{ inputs.configs }}
+      config-dir: ${{ inputs.config-dir }}
+      toolchain: ''
+      build-type: ''
+      presets: ${{ inputs.presets }}
+      release-configs: ${{ inputs.release-configs }}
+      generated-files: |
+        User/app_main.cpp
+        User/app_main.h
+        User/libxr_config.yaml
+      firmware-extensions: elf hex bin
+      size-tool: arm-none-eabi-size
+      canary-preset: ${{ inputs.canary-preset }}

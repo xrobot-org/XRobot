@@ -1,7 +1,7 @@
-"""共享工作流：模块 CI（.github/workflows/module-ci.yml）和 STM32 BSP CI
-（.github/workflows/bsp-stm32-ci.yml）。
-The shared workflows: Module CI (.github/workflows/module-ci.yml) and STM32 BSP CI
-(.github/workflows/bsp-stm32-ci.yml).
+"""共享工作流：模块 CI（.github/workflows/module-ci.yml）和共享 BSP CI
+（.github/workflows/bsp-ci.yml 及各平台包装）。
+The shared workflows: Module CI (.github/workflows/module-ci.yml) and shared BSP CI
+(.github/workflows/bsp-ci.yml and its per-platform wrappers).
 """
 
 import contextlib
@@ -222,18 +222,16 @@ def embedded_script(step, marker):
     return "\n".join(text[indent:] for text in lines[start:end])
 
 
-def load_bsp_workflow():
+def load_bsp_workflow(name="bsp-ci.yml"):
     """共享 BSP CI 工作流的内容。
     The content of the shared BSP CI workflow.
     """
-    return yaml.safe_load(
-        (REPOSITORY / ".github/workflows/bsp-stm32-ci.yml").read_text(encoding="utf-8")
-    )
+    return yaml.safe_load((REPOSITORY / f".github/workflows/{name}").read_text(encoding="utf-8"))
 
 
 class SharedBspWorkflow(TempDirTestCase):
-    """STM32 BSP 只需写 project 和 configs 的共享工作流。
-    The shared workflow of STM32 BSPs, which need only project and configs.
+    """公共 BSP CI 与各平台共享工作流的契约检查。
+    Contract checks for the common BSP CI and per-platform shared workflows.
     """
 
     def setUp(self):
@@ -245,11 +243,12 @@ class SharedBspWorkflow(TempDirTestCase):
             for name, job in self.shared["jobs"].items()
         }
 
-    def inputs(self):
+    def inputs(self, workflow=None):
         """工作流接受的输入。
         The inputs the workflow accepts.
         """
-        trigger = self.shared.get("on", self.shared.get(True))
+        target = workflow or self.shared
+        trigger = target.get("on", target.get(True))
         return trigger["workflow_call"]["inputs"]
 
     def plan(self, configs, presets="", release_configs=""):
@@ -323,7 +322,8 @@ class SharedBspWorkflow(TempDirTestCase):
         self.assertEqual(self.choose_tag(event_tag="v2.0.0", tags=tags), ("v2.0.0", "true"))
 
     def test_a_bsp_needs_only_project_and_configs(self):
-        inputs = self.inputs()
+        stm32 = load_bsp_workflow("bsp-stm32-ci.yml")
+        inputs = self.inputs(stm32)
         self.assertEqual(
             [name for name, spec in inputs.items() if spec.get("required")], ["project"]
         )
@@ -341,6 +341,44 @@ class SharedBspWorkflow(TempDirTestCase):
             "  with:\n    project: DevC\n    configs: |\n      default\n      hero\n"
         )
         self.assertTrue(set(caller["build"]["with"]) <= set(inputs))
+
+        mspm0_inputs = self.inputs(load_bsp_workflow("bsp-mspm0-ci.yml"))
+        self.assertEqual(
+            [name for name, spec in mspm0_inputs.items() if spec.get("required")], ["project"]
+        )
+        self.assertEqual(
+            mspm0_inputs["image"]["default"], "ghcr.io/xrobot-org/docker-image-mspm0:main"
+        )
+        self.assertEqual(mspm0_inputs["canary-preset"]["default"], "")
+        self.assertEqual(mspm0_inputs["presets"]["default"].splitlines()[0], "release")
+
+        hpm_inputs = self.inputs(load_bsp_workflow("bsp-hpm-ci.yml"))
+        self.assertEqual([name for name, spec in hpm_inputs.items() if spec.get("required")], [])
+        self.assertEqual(hpm_inputs["project"]["default"], "demo")
+        self.assertEqual(hpm_inputs["image"]["default"], "ghcr.io/xrobot-org/docker-image-hpm:main")
+        self.assertEqual(hpm_inputs["canary-preset"]["default"], "")
+        self.assertEqual(hpm_inputs["presets"]["default"].splitlines()[0], "release-flash-xip")
+
+    def test_platform_wrappers_forward_platform_defaults_to_shared_bsp_ci(self):
+        common_inputs = set(self.inputs())
+        expected = {
+            "bsp-stm32-ci.yml": ("elf hex bin", "arm-none-eabi-size", True),
+            "bsp-mspm0-ci.yml": ("elf hex bin", "arm-none-eabi-size", False),
+            "bsp-hpm-ci.yml": ("elf bin", "riscv32-unknown-elf-size", False),
+        }
+        for filename, (extensions, size_tool, has_flash_map) in expected.items():
+            wrapper = load_bsp_workflow(filename)
+            self.assertEqual(list(wrapper["jobs"]), ["bsp"])
+            job = wrapper["jobs"]["bsp"]
+            self.assertEqual(job["permissions"], {"contents": "write"})
+            self.assertEqual(job["uses"], "./.github/workflows/bsp-ci.yml")
+            self.assertTrue(set(job["with"]) <= common_inputs, filename)
+            self.assertEqual(job["with"]["firmware-extensions"], extensions)
+            self.assertEqual(job["with"]["size-tool"], size_tool)
+            if has_flash_map:
+                self.assertIn("User/flash_map.hpp", job["with"]["generated-files"])
+            else:
+                self.assertNotIn("User/flash_map.hpp", job["with"]["generated-files"])
 
     def test_the_context_and_release_refs_are_the_expressions_of_the_bsp_workflows(self):
         env = self.shared["env"]
@@ -396,13 +434,38 @@ class SharedBspWorkflow(TempDirTestCase):
                 "Publish the release files",
             ],
         )
+        self.assertEqual(
+            self.steps["libxr-master"],
+            [
+                "Checkout",
+                "Init submodules",
+                "Install pinned XRobot tools",
+                "Update LibXR to master",
+                "Resolve locked Modules",
+                "Configure",
+                "Build",
+                "Firmware size",
+            ],
+        )
+        canary = self.shared["jobs"]["libxr-master"]
+        self.assertIs(canary["continue-on-error"], True)
+        self.assertIn("schedule", canary["if"])
+        self.assertIn("workflow_dispatch", canary["if"])
+        for job_name in ("check", "build", "libxr-master"):
+            pin_step = next(
+                s
+                for s in self.shared["jobs"][job_name]["steps"]
+                if s.get("name") == "Install pinned XRobot tools"
+            )
+            self.assertIn("os.path.isfile", str(pin_step.get("run", "")), job_name)
+
         check = "\n".join(str(s.get("run", "")) for s in self.shared["jobs"]["check"]["steps"])
         self.assertIn("xrobot format --check", check)
         self.assertIn(
             'xrobot setup --frozen --context-ref "$XR_CONTEXT_REF" --release-ref "$XR_RELEASE_REF"',
             check,
         )
-        self.assertIn("libxr gen -i .ci-tools/cubemx.yaml -o User/app_main.cpp --xrobot", check)
+        self.assertIn("libxr gen -i .ci-tools/project.yaml -o User/app_main.cpp --xrobot", check)
         build = "\n".join(str(s.get("run", "")) for s in self.shared["jobs"]["build"]["steps"])
         self.assertIn('xrobot gen -c "$XR_CONFIG_DIR/$XR_CONFIG.yaml"', build)
         self.assertIn('cmake --build --preset "$XR_PRESET"', build)
@@ -947,6 +1010,69 @@ class ReleaseJob(TempDirTestCase):
         (self.tmp / "release-artifacts/hero-firmware/DevC-hero.hex").unlink()
         self.refused(
             lambda: self.assemble([hero]), "the artifact hero-firmware has no DevC-hero.hex"
+        )
+
+    def test_firmware_extensions_can_exclude_hex_for_hpm(self):
+        repo = self.bsp()
+        name = "default-release-flash-xip"
+        folder = repo / "dist" / name
+        for ext in ("elf", "bin"):
+            self.write(folder / f"demo-{name}.{ext}", f"demo {ext}")
+        self.write(folder / "demo-default.yaml", "config: default\n")
+        pkg_script = self.script("build", "Package firmware", "INFOCODE")
+        versions = {"xrobot": "1.0.0", "libxr": "6.0.0"}
+        with mock.patch("importlib.metadata.version", side_effect=versions.__getitem__):
+            self.run_script(
+                pkg_script,
+                repo,
+                XR_PROJECT="demo",
+                XR_NAME=name,
+                XR_CONFIG="default",
+                XR_PRESET="release-flash-xip",
+                XR_FIRMWARE_EXTENSIONS="elf bin",
+                XR_SIZE_OUTPUT=SIZE_OUTPUT,
+            )
+        info = json.loads(self.read(folder / "build-info.json"))
+        self.assertEqual(
+            info["files"],
+            {"elf": f"demo-{name}.elf", "bin": f"demo-{name}.bin", "config": "demo-default.yaml"},
+        )
+        artifact = self.tmp / "release-artifacts" / f"{name}-firmware"
+        shutil.copytree(folder, artifact)
+        rel_script = self.script("release", "Assemble the release files", "RELEASECODE")
+        self.run_script(
+            rel_script,
+            self.tmp,
+            XR_PROJECT="demo",
+            XR_TAG="v1.0.0",
+            XR_REPOSITORY="xrobot-org/bsp-hpm5301evklite",
+            XR_RELEASES=json.dumps(
+                [
+                    {
+                        "config": "default",
+                        "preset": "release-flash-xip",
+                        "name": name,
+                        "release": True,
+                    }
+                ]
+            ),
+            XR_TOOLCHAIN="",
+            XR_BUILD_TYPE="",
+            XR_IMAGE="ghcr.io/xrobot-org/docker-image-hpm:main",
+        )
+        release = self.tmp / "release"
+        self.assertEqual(
+            sorted(p.name for p in release.iterdir()),
+            sorted(
+                [
+                    f"demo-{name}-v1.0.0.elf",
+                    f"demo-{name}-v1.0.0.bin",
+                    "demo-default-v1.0.0.yaml",
+                    "demo-default-v1.0.0.tar.gz",
+                    "SHA256SUMS",
+                    "firmware-manifest.json",
+                ]
+            ),
         )
 
     def notes_path(self, event, found):
