@@ -471,7 +471,14 @@ class SharedBspWorkflow(TempDirTestCase):
                 for s in self.shared["jobs"][job_name]["steps"]
                 if s.get("name") == "Install pinned XRobot tools"
             )
-            self.assertIn("os.path.isfile", str(pin_step.get("run", "")), job_name)
+            pin_run = str(pin_step.get("run", ""))
+            self.assertIn("os.path.isfile", pin_run, job_name)
+            if job_name == "libxr-master":
+                self.assertNotIn("generator_pin", pin_run)
+                self.assertNotIn("LibXR_CppCodeGenerator", pin_run)
+            else:
+                self.assertIn("generator_pin", pin_run, job_name)
+                self.assertIn("LibXR_CppCodeGenerator", pin_run, job_name)
 
         check = "\n".join(str(s.get("run", "")) for s in self.shared["jobs"]["check"]["steps"])
         self.assertIn("xrobot format --check", check)

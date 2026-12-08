@@ -171,11 +171,14 @@ jobs:
           pin() { python3 -c 'import os, sys, yaml; print((yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}).get(sys.argv[2]) or "") if os.path.isfile(sys.argv[1]) else print("")' "$1" "$2"; }
           spec() { if [[ "$3" =~ ^[0-9a-f]{40}$ ]]; then echo "git+$2@$3"; else echo "$1==$3"; fi; }
           xrobot_pin=$(pin Modules/modules.yaml xrobot)
-          if [[ -z "$xrobot_pin" ]]; then
-            echo "::error::Pin xrobot in Modules/modules.yaml"
+          generator_pin=$(pin User/libxr_config.yaml generator)
+          if [[ -z "$xrobot_pin" || -z "$generator_pin" ]]; then
+            echo "::error::Pin xrobot in Modules/modules.yaml and generator in User/libxr_config.yaml"
             exit 1
           fi
-          python3 -m pip install "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")"
+          python3 -m pip install \
+            "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")" \
+            "$(spec libxr https://github.com/xrobot-org/LibXR_CppCodeGenerator.git "$generator_pin")"
       - name: Regenerate BSP objects
         run: |
           mkdir -p .ci-tools
@@ -249,11 +252,14 @@ jobs:
           pin() { python3 -c 'import os, sys, yaml; print((yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}).get(sys.argv[2]) or "") if os.path.isfile(sys.argv[1]) else print("")' "$1" "$2"; }
           spec() { if [[ "$3" =~ ^[0-9a-f]{40}$ ]]; then echo "git+$2@$3"; else echo "$1==$3"; fi; }
           xrobot_pin=$(pin Modules/modules.yaml xrobot)
-          if [[ -z "$xrobot_pin" ]]; then
-            echo "::error::Pin xrobot in Modules/modules.yaml"
+          generator_pin=$(pin User/libxr_config.yaml generator)
+          if [[ -z "$xrobot_pin" || -z "$generator_pin" ]]; then
+            echo "::error::Pin xrobot in Modules/modules.yaml and generator in User/libxr_config.yaml"
             exit 1
           fi
-          python3 -m pip install "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")"
+          python3 -m pip install \
+            "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")" \
+            "$(spec libxr https://github.com/xrobot-org/LibXR_CppCodeGenerator.git "$generator_pin")"
       - name: Resolve locked Modules
         run: xrobot setup --frozen --context-ref "$XR_CONTEXT_REF" --release-ref "$XR_RELEASE_REF"
       - name: Configure
