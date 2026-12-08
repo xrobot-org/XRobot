@@ -152,10 +152,16 @@ jobs:
           submodules: recursive
 
       - name: Install build dependencies
+        env:
+          XR_APT_PACKAGES: ${{ inputs.apt-packages }}
         shell: bash
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends libgpiod-dev ${{ inputs.apt-packages }}
+          set -euo pipefail
+          if [[ -n "${XR_APT_PACKAGES//[[:space:]]/}" ]]; then
+            read -r -d '' -a pkgs < <(printf '%s\0' "$XR_APT_PACKAGES") || true
+            apt-get update
+            apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
           python3 -m pip install ./.tools/XRobot
 
       - name: Resolve dependencies and generate the constructor probe
