@@ -43,6 +43,10 @@ on:
         description: Configurations published on a release, one per line; empty publishes every configuration but default, or default when it is the only one
         type: string
         default: ''
+      release-presets:
+        description: CMake presets published on a release, one per line; empty publishes every preset
+        type: string
+        default: ''
       image:
         description: Build container image
         type: string
@@ -69,6 +73,7 @@ jobs:
       build-type: ${{ inputs.build-type }}
       presets: ${{ inputs.presets }}
       release-configs: ${{ inputs.release-configs }}
+      release-presets: ${{ inputs.release-presets }}
       generated-files: |
         User/app_main.cpp
         User/app_main.h

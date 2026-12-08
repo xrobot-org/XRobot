@@ -11,9 +11,13 @@ on:
   workflow_call:
     inputs:
       project:
-        description: CMake project name of the BSP, which is the base name of the ELF
+        description: CMake project name of the BSP, which is the base name of the release files (and of the ELF unless elf-name is set)
         type: string
         required: true
+      elf-name:
+        description: Base name of the built ELF; empty uses project
+        type: string
+        default: ''
       image:
         description: Build container image
         type: string
@@ -40,6 +44,10 @@ on:
         default: ''
       release-configs:
         description: Configurations published on a release, one per line; empty publishes every configuration but default, or default when it is the only one
+        type: string
+        default: ''
+      release-presets:
+        description: CMake presets published on a release, one per line; empty publishes every preset
         type: string
         default: ''
       generated-files:
@@ -94,6 +102,7 @@ jobs:
           XR_CONFIGS: ${{ inputs.configs }}
           XR_PRESETS: ${{ inputs.presets }}
           XR_RELEASE_CONFIGS: ${{ inputs.release-configs }}
+          XR_RELEASE_PRESETS: ${{ inputs.release-presets }}
         run: |
           python3 - <<'PYCODE'
           import json, os, re, sys
@@ -106,24 +115,29 @@ jobs:
           configs = lines('XR_CONFIGS') or ['default']
           presets = lines('XR_PRESETS') or ['']
           chosen = lines('XR_RELEASE_CONFIGS')
-          for value in configs + presets + chosen:
+          chosen_presets = lines('XR_RELEASE_PRESETS')
+          for value in configs + presets + chosen + chosen_presets:
               if value and not re.fullmatch(r'[A-Za-z0-9_.-]+', value):
                   fail(f"{value!r} is not a plain name (letters, digits, _ . -)")
           unbuilt = [c for c in chosen if c not in configs]
           if unbuilt:
               fail(f"release-configs lists {', '.join(unbuilt)}, which is not in configs")
+          unbuilt_presets = [p for p in chosen_presets if p not in presets]
+          if unbuilt_presets:
+              fail(f"release-presets lists {', '.join(unbuilt_presets)}, which is not in presets")
           if chosen:
               published = chosen
           elif configs == ['default']:
               published = ['default']
           else:
               published = [c for c in configs if c != 'default']
+          published_presets = chosen_presets or presets
           builds = [
               {
                   'config': config,
                   'preset': preset,
                   'name': '-'.join(p for p in (config, preset) if p),
-                  'release': config in published,
+                  'release': config in published and preset in published_presets,
               }
               for config in configs for preset in presets
           ]
@@ -157,14 +171,11 @@ jobs:
           pin() { python3 -c 'import os, sys, yaml; print((yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}).get(sys.argv[2]) or "") if os.path.isfile(sys.argv[1]) else print("")' "$1" "$2"; }
           spec() { if [[ "$3" =~ ^[0-9a-f]{40}$ ]]; then echo "git+$2@$3"; else echo "$1==$3"; fi; }
           xrobot_pin=$(pin Modules/modules.yaml xrobot)
-          generator_pin=$(pin User/libxr_config.yaml generator)
-          if [[ -z "$xrobot_pin" || -z "$generator_pin" ]]; then
-            echo "::error::Pin xrobot in Modules/modules.yaml and generator in User/libxr_config.yaml"
+          if [[ -z "$xrobot_pin" ]]; then
+            echo "::error::Pin xrobot in Modules/modules.yaml"
             exit 1
           fi
-          python3 -m pip install \
-            "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")" \
-            "$(spec libxr https://github.com/xrobot-org/LibXR_CppCodeGenerator.git "$generator_pin")"
+          python3 -m pip install "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")"
       - name: Regenerate BSP objects
         run: |
           mkdir -p .ci-tools
@@ -213,6 +224,7 @@ jobs:
       options: --user 0
     env:
       XR_PROJECT: ${{ inputs.project }}
+      XR_ELF_NAME: ${{ inputs.elf-name }}
       XR_CONFIG: ${{ matrix.config }}
       XR_PRESET: ${{ matrix.preset }}
       XR_NAME: ${{ matrix.name }}
@@ -237,14 +249,11 @@ jobs:
           pin() { python3 -c 'import os, sys, yaml; print((yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}).get(sys.argv[2]) or "") if os.path.isfile(sys.argv[1]) else print("")' "$1" "$2"; }
           spec() { if [[ "$3" =~ ^[0-9a-f]{40}$ ]]; then echo "git+$2@$3"; else echo "$1==$3"; fi; }
           xrobot_pin=$(pin Modules/modules.yaml xrobot)
-          generator_pin=$(pin User/libxr_config.yaml generator)
-          if [[ -z "$xrobot_pin" || -z "$generator_pin" ]]; then
-            echo "::error::Pin xrobot in Modules/modules.yaml and generator in User/libxr_config.yaml"
+          if [[ -z "$xrobot_pin" ]]; then
+            echo "::error::Pin xrobot in Modules/modules.yaml"
             exit 1
           fi
-          python3 -m pip install \
-            "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")" \
-            "$(spec libxr https://github.com/xrobot-org/LibXR_CppCodeGenerator.git "$generator_pin")"
+          python3 -m pip install "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")"
       - name: Resolve locked Modules
         run: xrobot setup --frozen --context-ref "$XR_CONTEXT_REF" --release-ref "$XR_RELEASE_REF"
       - name: Configure
@@ -282,12 +291,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          elf=$(find build -name "$XR_PROJECT.elf" -print -quit)
+          elf_name=${XR_ELF_NAME:-$XR_PROJECT}
+          elf=$(find build -name "$elf_name.elf" -print -quit)
           if [[ -z "$elf" ]]; then
-            echo "::error::build contains no $XR_PROJECT.elf"
+            echo "::error::build contains no $elf_name.elf"
             exit 1
           fi
-          output=$(dirname "$elf")/$XR_PROJECT
+          output=$(dirname "$elf")/$elf_name
           stem="$XR_PROJECT-$XR_NAME"
           mkdir -p "dist/$XR_NAME"
           IFS=$' \t\n\r' read -r -d '' -a extensions < <(printf '%s\0' "${XR_FIRMWARE_EXTENSIONS:-elf hex bin}")
@@ -621,6 +631,7 @@ jobs:
       options: --user 0
     env:
       XR_PROJECT: ${{ inputs.project }}
+      XR_ELF_NAME: ${{ inputs.elf-name }}
       XR_CONFIGS: ${{ inputs.configs }}
       XR_CONFIG_DIR: ${{ inputs.config-dir }}
       XR_TOOLCHAIN: ${{ inputs.toolchain }}
@@ -644,14 +655,11 @@ jobs:
           pin() { python3 -c 'import os, sys, yaml; print((yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}).get(sys.argv[2]) or "") if os.path.isfile(sys.argv[1]) else print("")' "$1" "$2"; }
           spec() { if [[ "$3" =~ ^[0-9a-f]{40}$ ]]; then echo "git+$2@$3"; else echo "$1==$3"; fi; }
           xrobot_pin=$(pin Modules/modules.yaml xrobot)
-          generator_pin=$(pin User/libxr_config.yaml generator)
-          if [[ -z "$xrobot_pin" || -z "$generator_pin" ]]; then
-            echo "::error::Pin xrobot in Modules/modules.yaml and generator in User/libxr_config.yaml"
+          if [[ -z "$xrobot_pin" ]]; then
+            echo "::error::Pin xrobot in Modules/modules.yaml"
             exit 1
           fi
-          python3 -m pip install \
-            "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")" \
-            "$(spec libxr https://github.com/xrobot-org/LibXR_CppCodeGenerator.git "$generator_pin")"
+          python3 -m pip install "$(spec xrobot https://github.com/xrobot-org/XRobot.git "$xrobot_pin")"
       - name: Update LibXR to master
         shell: bash
         run: |
@@ -670,7 +678,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          preset=${XR_CANARY_PRESET:-$(printf '%s\n' "$XR_PRESETS" | awk 'NF { print $1; exit }')}
+          preset=$(printf '%s\n' "$XR_CANARY_PRESET" "$XR_PRESETS" | awk 'NF { print $1; exit }')
           if [[ -n "$GCC_TOOLCHAIN_ROOT" && ( -n "$preset" || "$XR_TOOLCHAIN" == *gcc-arm-none-eabi* ) ]]; then
             export PATH="$GCC_TOOLCHAIN_ROOT:$PATH"
           fi
@@ -686,7 +694,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          preset=${XR_CANARY_PRESET:-$(printf '%s\n' "$XR_PRESETS" | awk 'NF { print $1; exit }')}
+          preset=$(printf '%s\n' "$XR_CANARY_PRESET" "$XR_PRESETS" | awk 'NF { print $1; exit }')
           config=$(printf '%s\n' "$XR_CONFIGS" | awk 'NF { print $1; exit }')
           config=${config:-default}
           if [[ -n "$GCC_TOOLCHAIN_ROOT" && ( -n "$preset" || "$XR_TOOLCHAIN" == *gcc-arm-none-eabi* ) ]]; then
@@ -704,9 +712,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          elf=$(find build -name "$XR_PROJECT.elf" -print -quit)
+          elf_name=${XR_ELF_NAME:-$XR_PROJECT}
+          elf=$(find build -name "$elf_name.elf" -print -quit)
           if [[ -z "$elf" ]]; then
-            echo "::error::build contains no $XR_PROJECT.elf"
+            echo "::error::build contains no $elf_name.elf"
             exit 1
           fi
           if [[ -n "$GCC_TOOLCHAIN_ROOT" ]]; then export PATH="$PATH:$GCC_TOOLCHAIN_ROOT"; fi

@@ -71,14 +71,14 @@ references the upstream branch is re-run manually after the upstream merge.
    （如 `v1.0.0`），发布工作流随即构建并上传到 PyPI。tag 只标记提交，`pyproject.toml` 中必须已经
    是要发布的版本号。CodeGenerator 的发布工作流把 LibXR master 当时的提交写成默认检出的提交，
    所以这一步在 LibXR 合并之后。
-4. XRobot 把 `v1` 移到同一个提交。模块 CI 通过 `module-ci.yml@v1`、STM32 BSP 的 CI 通过
-   `bsp-stm32-ci.yml@v1` 调用本仓库的共享工作流；共享工作流有不兼容的修改时改用 `v2`。
+4. XRobot 把 `v1` 移到同一个提交。模块 CI 通过 `module-ci.yml@v1`、各平台 BSP 的 CI 通过
+   `bsp-stm32-ci.yml@v1`、`bsp-mspm0-ci.yml@v1` 与 `bsp-hpm-ci.yml@v1` 调用本仓库的共享工作流；共享工作流有不兼容的修改时改用 `v2`。注意 XRobot 的发版 tag（`v1`、`v1.x.y`）必须保持轻量标签，不能用附注标签（`git tag -a`），否则平台封装工作流跨仓嵌套调用 `./.github/workflows/bsp-ci.yml` 时会被 GitHub Actions 拒绝解析。
 5. 各模块在 dev 上把 CI 改为调用 `module-ci.yml@v1`（删去指向 dev 的 `xrobot-ref`、`libxr-ref`、
    `dependency-ref`），再从 dev 合入 master；模块源（catalog）随后合入 master 并重新部署。
-6. 各 BSP 在 dev 上把 LibXR 子模块更新到第 1 步合入的提交，CI 改为调用 `bsp-stm32-ci.yml@v1`，
-   按模块的 master 重新解析 `xrobot.lock`，再从 dev 合入 master。STM32 BSP 的 master 推送由
-   `bsp-stm32-ci.yml` 打下一个补丁号 tag（首次为 `v1.0.0`）并发布固件，合并提交已有 `v` tag 时
-   由那个 tag 发布。模板仓库同样在 dev 上更新 LibXR 子模块，再从 dev 合入 master。
+6. 各 BSP 在 dev 上把 LibXR 子模块更新到第 1 步合入的提交，CI 改为调用对应平台的共享工作流
+   （`bsp-stm32-ci.yml@v1` / `bsp-mspm0-ci.yml@v1` / `bsp-hpm-ci.yml@v1`），按模块的 master 重新解析
+   `xrobot.lock`，再从 dev 合入 master。BSP 的 master 推送由共享工作流打下一个补丁号 tag（首次为
+   `v1.0.0`）并发布固件，合并提交已有 `v` tag 时由那个 tag 发布。模板仓库同样在 dev 上更新 LibXR 子模块，再从 dev 合入 master。
 7. 文档网站从 dev 合入 master，`master` 的推送触发部署（Pages 的 `github-pages` 环境需允许 `master`）。
    VS Code 扩展从 dev 合入 master，在合并提交上推送 tag `v` 加版本号（与 `package.json` 一致），
    Release 工作流打包 `.vsix` 并创建 GitHub Release；扩展随后上架 VS Code Marketplace。
@@ -98,17 +98,21 @@ what it depends on already in place:
    version. The CodeGenerator publish workflow writes the commit LibXR master has at that moment as
    the default checkout, so this step comes after the LibXR merge.
 4. XRobot moves `v1` to the same commit. Module CI calls this repository's shared workflows as
-   `module-ci.yml@v1` and the CI of STM32 BSPs as `bsp-stm32-ci.yml@v1`; an incompatible change
-   to a shared workflow moves to `v2`.
+   `module-ci.yml@v1`, and BSP CI calls `bsp-stm32-ci.yml@v1`, `bsp-mspm0-ci.yml@v1`, or
+   `bsp-hpm-ci.yml@v1`; an incompatible change to a shared workflow moves to `v2`. Keep XRobot's
+   release tags (`v1`, `v1.x.y`) as lightweight tags rather than annotated tags (`git tag -a`),
+   because GitHub Actions rejects cross-repo nested `./.github/workflows/bsp-ci.yml` calls when the
+   caller tag resolves to a tag object.
 5. Each Module switches its CI on dev to `module-ci.yml@v1` (dropping the `xrobot-ref`,
    `libxr-ref` and `dependency-ref` that point at dev) and then merges dev into master; the Module
    Sources (catalogs) then merge into master and are deployed again.
-6. Each BSP updates its LibXR submodule on dev to the commit merged in step 1, switches its CI to
-   `bsp-stm32-ci.yml@v1`, resolves `xrobot.lock` again against the master branches of its
-   Modules, and then merges dev into master. On the push to master of an STM32 BSP,
-   `bsp-stm32-ci.yml` tags the next patch version (`v1.0.0` for the first) and publishes the
-   firmware; when the merge commit already has a `v` tag, that tag publishes it. The template repositories update their LibXR
-   submodule on dev as well and then merge dev into master.
+6. Each BSP updates its LibXR submodule on dev to the commit merged in step 1, switches its CI to its
+   platform shared workflow (`bsp-stm32-ci.yml@v1`, `bsp-mspm0-ci.yml@v1`, or `bsp-hpm-ci.yml@v1`),
+   resolves `xrobot.lock` again against the master branches of its Modules, and then merges dev into
+   master. On the push to master of a BSP, the shared workflow tags the next patch version (`v1.0.0`
+   for the first) and publishes the firmware; when the merge commit already has a `v` tag, that tag
+   publishes it. The template repositories update their LibXR submodule on dev as well and then merge
+   dev into master.
 7. The documentation website merges dev into master, and the push to `master` deploys it (the
    `github-pages` environment of Pages has to allow `master`). The VS Code extension merges dev
    into master and pushes the tag `v` plus the version (matching `package.json`) on the merge
@@ -116,6 +120,7 @@ what it depends on already in place:
    extension is then published to the VS Code Marketplace.
 
 ```sh
+# Lightweight tag only (no `-a`), so nested `./.github/workflows/bsp-ci.yml` resolves across repos.
 git tag -f v1 'v1.0.0^{commit}'
 git push -f origin v1
 ```

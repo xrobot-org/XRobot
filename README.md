@@ -335,10 +335,9 @@ class BMI088
 and CI configuration. The CI of every Module calls `.github/workflows/module-ci.yml` in this
 repository.
 
-STM32 BSP 的 CI 调用 `.github/workflows/bsp-stm32-ci.yml`，BSP 在配置中写出工程名和要构建的配置：
+各平台 BSP 的 CI 分别调用本仓库对应的共享工作流（STM32 用 `.github/workflows/bsp-stm32-ci.yml`，MSPM0 用 `.github/workflows/bsp-mspm0-ci.yml`，HPM 用 `.github/workflows/bsp-hpm-ci.yml`），BSP 在配置中写出工程名和要构建的配置（以 STM32 为例）：
 
-The CI of an STM32 BSP calls `.github/workflows/bsp-stm32-ci.yml`, and the BSP only names its
-project and the configurations to build:
+The CI of each platform BSP calls its shared workflow in this repository (`.github/workflows/bsp-stm32-ci.yml` for STM32, `.github/workflows/bsp-mspm0-ci.yml` for MSPM0, and `.github/workflows/bsp-hpm-ci.yml` for HPM), and the BSP only names its project and the configurations to build (STM32 example):
 
 ```yaml
 name: build
