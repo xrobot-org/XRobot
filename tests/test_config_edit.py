@@ -264,6 +264,34 @@ class AddInstance(EditTestCase):
         self.add()
         self.assertEqual(config_edit.format_files([self.path], check=True), [])
 
+    def test_array_and_mixed_declarator_fields_seed_valid_defaults(self):
+        self.module(
+            "Arr",
+            "struct Item { int a = 1; int b = 2; };\n"
+            "class Arr { public:\n"
+            "  struct Param {\n"
+            "    Item items[2];\n"
+            "    int gains[3] = {10, 20, 30};\n"
+            "    Item* ptr = nullptr, single;\n"
+            "  };\n"
+            "  explicit Arr(Param param = {}) {} };",
+        )
+        self.add("Arr", "arr")
+        self.assertEqual(
+            self.instances()[-1]["args"],
+            [
+                {
+                    "param": {
+                        "items": "{}",
+                        "gains": "{10, 20, 30}",
+                        "ptr": "nullptr",
+                        "single": {"a": "1", "b": "2"},
+                    }
+                }
+            ],
+        )
+        self.assertEqual(config_edit.format_files([self.path], check=True), [])
+
     def test_unfilled_dependencies_follow_the_rules_of_gen(self):
         # 以前参数类型取自最后一个有同名参数的构造函数，列出的候选与 gen 的不同。类内别名展开
         # 后比较；后面的实例不是候选。
@@ -791,6 +819,36 @@ class SyncConfig(EditTestCase):
             encoding="utf-8",
         )
         self.assertEqual(config_edit.sync_config(self.path, modules, index, "User/xrobot.yaml"), "")
+
+    def test_sync_adds_array_fields_with_array_defaults(self):
+        self.module(
+            "Arr",
+            "struct Item { int a = 1; int b = 2; };\n"
+            "class Arr { public:\n"
+            "  struct Param { int id = 1; };\n"
+            "  explicit Arr(Param param = {}) {} };",
+        )
+        self.config(
+            "modules:\n  - module: team/Arr\n    id: arr\n    args:\n      - param: {id: 1}\n"
+        )
+        self.module(
+            "Arr",
+            "struct Item { int a = 1; int b = 2; };\n"
+            "class Arr { public:\n"
+            "  struct Param {\n"
+            "    int id = 1;\n"
+            "    Item items[2];\n"
+            "    int gains[3] = {10, 20, 30};\n"
+            "  };\n"
+            "  explicit Arr(Param param = {}) {} };",
+        )
+        modules, index = self.modules_and_index()
+        config_edit.sync_config(self.path, modules, index)
+        self.assertEqual(
+            self.instances()[0]["args"][0]["param"],
+            {"id": "1", "items": "{}", "gains": "{10, 20, 30}"},
+        )
+        self.assertEqual(config_edit.sync_config(self.path, modules, index), "")
 
 
 class ModulesYaml(TempDirTestCase):

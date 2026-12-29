@@ -170,6 +170,56 @@ class Aggregates(MappingTestCase):
         )
         self.assertIn(".mode = E::Mode::B", self.value("E", "param", {"mode": "E::Mode::B"}))
 
+    def test_array_and_mixed_declarator_fields_are_checked_by_their_own_types(self):
+        self.module(
+            "Arr",
+            "struct Item { int a = 1; int b = 2; };\n"
+            "class Arr { public:\n"
+            "  struct Param { Item items[2]; Item* ptr = nullptr, single; };\n"
+            "  explicit Arr(Param param = {}) {} };",
+        )
+        code = self.value(
+            "Arr",
+            "param",
+            {
+                "items": ["{.a = 1, .b = 2}", "{.a = 3, .b = 4}"],
+                "ptr": "nullptr",
+                "single": {"a": "5", "b": "6"},
+            },
+        )
+        self.assertIn(".items = {{.a = 1, .b = 2}, {.a = 3, .b = 4}}", code)
+        self.assertIn(".single = {.a = 5, .b = 6}", code)
+        code_brace = self.value(
+            "Arr",
+            "param",
+            {
+                "items": "{{1, 2}, {3, 4}}",
+                "ptr": "nullptr",
+                "single": {"a": "5", "b": "6"},
+            },
+        )
+        self.assertIn(".items = {{1, 2}, {3, 4}}", code_brace)
+        self.rejected(
+            "Arr",
+            "param",
+            {
+                "items": {"a": "1", "b": "2"},
+                "ptr": "nullptr",
+                "single": {"a": "5", "b": "6"},
+            },
+            r"p\.args\.param\.items: cannot verify the fields of Item\[2\]",
+        )
+        self.rejected(
+            "Arr",
+            "param",
+            {
+                "items": "{}",
+                "ptr": "nullptr",
+                "single": {"a": "5"},
+            },
+            r"p\.args\.param\.single: missing b \(data members of Item\)",
+        )
+
 
 class Unmappable(MappingTestCase):
     """无法检查字段的类型拒绝映射。
@@ -412,6 +462,38 @@ class A { public:
         )
         self.value(
             "A", "param", {"gains": {"kp": "2.0f", "ki": "0.5f"}, "count": "3", "name": '"x"'}
+        )
+        self.compile()
+
+    def test_aggregate_with_struct_array_and_mixed_declarators_compiles(self):
+        self.module(
+            "Arr",
+            """#include <cstdlib>
+struct Item { int a = 1; int b = 2; };
+struct Param {
+  Item items[2];
+  int gains[3] = {10, 20, 30};
+  Item* ptr = nullptr, single;
+};
+class Arr { public:
+  explicit Arr(Param param = {}) {
+    if (param.items[0].a != 1 || param.items[0].b != 2 || param.items[1].a != 3 ||
+        param.items[1].b != 4 || param.gains[0] != 10 || param.gains[2] != 30 ||
+        param.ptr != nullptr || param.single.a != 5 || param.single.b != 6) {
+      std::abort();
+    }
+  }
+};""",
+        )
+        self.value(
+            "Arr",
+            "param",
+            {
+                "items": ["{.a = 1, .b = 2}", "{.a = 3, .b = 4}"],
+                "gains": "{10, 20, 30}",
+                "ptr": "nullptr",
+                "single": {"a": "5", "b": "6"},
+            },
         )
         self.compile()
 

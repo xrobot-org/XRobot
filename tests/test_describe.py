@@ -227,6 +227,37 @@ class ModulesAndTypes(DescribeTestCase):
         self.assertEqual(types["U::V"]["kind"], "opaque")
         self.assertIn("contains a union", types["U::V"]["reason"])
 
+    def test_array_and_mixed_declarator_fields_report_exact_types_and_defaults(self):
+        self.module(
+            "Arr",
+            "struct Item { int a = 1; int b = 2; };\n"
+            "class Arr { public:\n"
+            "  struct Param {\n"
+            "    Item items[2];\n"
+            "    int gains[3] = {10, 20, 30};\n"
+            "    Item* ptr = nullptr, single;\n"
+            "  };\n"
+            "  explicit Arr(Param param = {}) {} };",
+        )
+        types = describe(self.project)["types"]
+        self.assertEqual(
+            types["Arr::Param"],
+            {
+                "kind": "aggregate",
+                "fields": [
+                    {"name": "items", "type": "Item[2]", "type_ref": None, "default": None},
+                    {
+                        "name": "gains",
+                        "type": "int[3]",
+                        "type_ref": None,
+                        "default": "{10, 20, 30}",
+                    },
+                    {"name": "ptr", "type": "Item*", "type_ref": None, "default": "nullptr"},
+                    {"name": "single", "type": "Item", "type_ref": "Item", "default": None},
+                ],
+            },
+        )
+
     def test_template_parameters_and_libraries(self):
         self.module(
             "Buf",
