@@ -63,6 +63,22 @@ _SPECIFIERS = {
     "explicit",
     "virtual",
 }
+_BUILTIN_TYPE_NAMES = {
+    "bool",
+    "char",
+    "char8_t",
+    "char16_t",
+    "char32_t",
+    "double",
+    "float",
+    "int",
+    "long",
+    "short",
+    "signed",
+    "unsigned",
+    "void",
+    "wchar_t",
+}
 _ATTRIBUTES = r"(?:\[\[[^\]]*\]\]\s*|alignas\s*\([^)]*\)\s*)*"
 _QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
 
@@ -711,30 +727,38 @@ def _pointer_start(tokens: Sequence[Token]) -> int:
     The index of the first top-level pointer or reference modifier (*, &, &&, including A::*)
     in a field type's tokens, or len(tokens) when there is none.
     """
+    groups: dict[int, int] = {}
     n = 0
     while n < len(tokens):
         text = tokens[n].text
         if text == "(" or (text == "<" and n and tokens[n - 1].kind == "identifier"):
-            n = close_token(tokens, n) + 1
+            end = close_token(tokens, n)
+            if n and tokens[n - 1].kind == "identifier":
+                groups[end] = n - 1
+            n = end + 1
             continue
         if text in ("*", "&", "&&"):
-            # 指向成员指针（如 int Foo::* p）：把紧邻的 Foo:: 一并归入指针修饰符。
-            # Pointer-to-member (e.g. int Foo::* p): include the preceding Foo:: scope.
+            if not n or tokens[n - 1].text != "::":
+                return n
+            # 回溯 Foo::，沿用正向扫描的配对，避免把模板实参里的比较符当成尖括号。
+            # Walk back over Foo:: using the forward matches, so comparisons in template
+            # arguments do not count as angle brackets.
+            base = next(i for i, token in enumerate(tokens) if token.text not in _SPECIFIERS)
             start = n
-            while start >= 2 and tokens[start - 1].text == "::":
-                start -= 2
-                if start >= 1 and tokens[start].text == ">":
-                    depth = 1
-                    while start > 0 and depth:
-                        start -= 1
-                        if tokens[start].text == ">":
-                            depth += 1
-                        elif tokens[start].text == "<":
-                            depth -= 1
-                    if start > 0 and tokens[start - 1].kind == "identifier":
-                        start -= 1
-            if start >= 1 and tokens[start - 1].text == "::":
-                start -= 1
+            while start and tokens[start - 1].text == "::":
+                scope = groups.get(start - 2, start - 2)
+                if (
+                    scope <= base
+                    or tokens[scope].kind != "identifier"
+                    or tokens[scope].text in _SPECIFIERS
+                    or tokens[scope].text in _BUILTIN_TYPE_NAMES
+                ):
+                    # 全局限定符 :: 归入指针写法，前面的基本类型仍归入声明说明符。
+                    # A leading :: belongs to the pointer, leaving the base type intact.
+                    return start - 1
+                start = scope
+                if tokens[start - 1].text == "template":
+                    start -= 1
             return start
         n += 1
     return len(tokens)

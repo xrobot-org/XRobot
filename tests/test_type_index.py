@@ -196,6 +196,43 @@ class Fields(TypeIndexTestCase):
             },
         )
 
+    def test_member_pointer_scopes_leave_the_base_type_for_later_declarators(self):
+        entry = self.index(
+            "struct Foo {};\n"
+            "template <int N> struct Flag {};\n"
+            "template <typename T> struct Box {};\n"
+            "namespace ns {\n"
+            "  struct Item {};\n"
+            "  template <typename T> struct Outer { struct Inner {}; };\n"
+            "}\n"
+            "template <int N> struct Mixed {\n"
+            "  int ::Foo::*global, plain;\n"
+            "  int Flag<(N < 2)>::*less, less_plain;\n"
+            "  int Flag<(N > 0)>::*greater, greater_plain;\n"
+            "  const unsigned long :: Foo :: * const spaced = nullptr, spaced_plain = 0;\n"
+            "  const ns::Item ns :: Outer<Box<int>> :: Inner::*qualified, qualified_plain;\n"
+            "};\n"
+        ).resolve("Mixed<2>")
+        self.assertEqual(
+            entry.fields(),
+            [
+                ("global", "int ::Foo::*", "public"),
+                ("plain", "int", "public"),
+                ("less", "int Flag<(N < 2)>::*", "public"),
+                ("less_plain", "int", "public"),
+                ("greater", "int Flag<(N > 0)>::*", "public"),
+                ("greater_plain", "int", "public"),
+                ("spaced", "const unsigned long :: Foo :: * const", "public"),
+                ("spaced_plain", "const unsigned long", "public"),
+                (
+                    "qualified",
+                    "const ns::Item ns :: Outer<Box<int>> :: Inner::*",
+                    "public",
+                ),
+                ("qualified_plain", "const ns::Item", "public"),
+            ],
+        )
+
     def test_default_member_initializer_texts(self):
         defaults = self.index(FIELDS).resolve("ns::Fields").layout().field_defaults
         self.assertEqual(
