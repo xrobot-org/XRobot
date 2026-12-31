@@ -661,7 +661,7 @@ def _is_function(member: Sequence[Token]) -> bool:
         text = member[k].text
         if text in ("=", "{", ":"):
             return False
-        if text == "[" and k + 1 < len(member) and member[k + 1].text == "[":
+        if text == "[":
             k = close_token(member, k) + 1
             continue
         if (
@@ -678,6 +678,79 @@ def _is_function(member: Sequence[Token]) -> bool:
             return True
         k += 1
     return False
+
+
+def _strip_field_attrs(tokens: Sequence[Token]) -> list[Token]:
+    """去掉字段类型写法中的 alignas、__attribute__、[[属性]] 和 mutable。
+    Drop alignas, __attribute__, [[attributes]] and mutable from a field type's tokens.
+    """
+    kept: list[Token] = []
+    n = 0
+    while n < len(tokens):
+        token = tokens[n]
+        if (
+            token.text in ("alignas", "__attribute__")
+            and n + 1 < len(tokens)
+            and tokens[n + 1].text == "("
+        ):
+            n = close_token(tokens, n + 1) + 1
+            continue
+        if token.text == "[" and n + 1 < len(tokens) and tokens[n + 1].text == "[":
+            n = close_token(tokens, n) + 1
+            continue
+        if token.text == "mutable":
+            n += 1
+            continue
+        kept.append(token)
+        n += 1
+    return kept
+
+
+def _pointer_start(tokens: Sequence[Token]) -> int:
+    """字段类型记号中第一个顶层指针或引用修饰符（*、&、&&，含 A::*）的下标；没有时为 len(tokens)。
+    The index of the first top-level pointer or reference modifier (*, &, &&, including A::*)
+    in a field type's tokens, or len(tokens) when there is none.
+    """
+    n = 0
+    while n < len(tokens):
+        text = tokens[n].text
+        if text == "(" or (text == "<" and n and tokens[n - 1].kind == "identifier"):
+            n = close_token(tokens, n) + 1
+            continue
+        if text in ("*", "&", "&&"):
+            # 指向成员指针（如 int Foo::* p）：把紧邻的 Foo:: 一并归入指针修饰符。
+            # Pointer-to-member (e.g. int Foo::* p): include the preceding Foo:: scope.
+            start = n
+            while start >= 2 and tokens[start - 1].text == "::":
+                start -= 2
+                if start >= 1 and tokens[start].text == ">":
+                    depth = 1
+                    while start > 0 and depth:
+                        start -= 1
+                        if tokens[start].text == ">":
+                            depth += 1
+                        elif tokens[start].text == "<":
+                            depth -= 1
+                    if start > 0 and tokens[start - 1].kind == "identifier":
+                        start -= 1
+            if start >= 1 and tokens[start - 1].text == "::":
+                start -= 1
+            return start
+        n += 1
+    return len(tokens)
+
+
+def _join_field_type(base_type: str, pointer_text: str, array_suffix: str) -> str:
+    """把声明说明符、单个声明器的指针/引用修饰符和数组维度拼成字段类型写法。
+    Combine the declaration specifiers, one declarator's pointer/reference modifiers and its
+    array dimensions into a field type spelling.
+    """
+    result = base_type
+    if pointer_text:
+        if result and pointer_text[0] not in ("*", "&"):
+            result += " "
+        result += pointer_text
+    return result + array_suffix
 
 
 def _record_fields(
@@ -723,10 +796,8 @@ def _record_fields(
         m = 0
         while m < len(part):
             token = part[m]
-            if m and token.text in ("{", "=", "[", ":"):
-                break
             if (
-                token.text in ("alignas", "__attribute__")
+                token.text in ("alignas", "__attribute__", "decltype")
                 and m + 1 < len(part)
                 and part[m + 1].text == "("
             ):
@@ -735,6 +806,8 @@ def _record_fields(
             if token.text == "[" and m + 1 < len(part) and part[m + 1].text == "[":
                 m = close_token(part, m) + 1
                 continue
+            if m and token.text in ("{", "=", "[", ":"):
+                break
             if token.text == "<":
                 m = close_token(part, m) + 1
                 continue
@@ -743,35 +816,44 @@ def _record_fields(
             m += 1
         if name_index is None:
             continue
+        prefix_tokens = _strip_field_attrs(part[:name_index])
         if base_type is None:
-            type_tokens = list(part[:name_index])
-            spelled = []
-            n = 0
-            while n < len(type_tokens):
-                token = type_tokens[n]
-                if (
-                    token.text in ("alignas", "__attribute__")
-                    and n + 1 < len(type_tokens)
-                    and type_tokens[n + 1].text == "("
-                ):
-                    n = close_token(type_tokens, n + 1) + 1
-                    continue
-                if (
-                    token.text == "["
-                    and n + 1 < len(type_tokens)
-                    and type_tokens[n + 1].text == "["
-                ):
-                    n = close_token(type_tokens, n) + 1
-                    continue
-                if token.text == "mutable":
-                    n += 1
-                    continue
-                spelled.append(token)
-                n += 1
-            base_type = header.text[spelled[0].start : spelled[-1].end].strip() if spelled else ""
-        name = part[name_index].text
-        layout.fields.append((name, base_type, access))
+            split = _pointer_start(prefix_tokens)
+            spec_tokens = prefix_tokens[:split]
+            pointer_tokens = prefix_tokens[split:]
+            base_type = (
+                header.text[spec_tokens[0].start : spec_tokens[-1].end].strip()
+                if spec_tokens
+                else ""
+            )
+        else:
+            pointer_tokens = prefix_tokens
+        pointer_text = (
+            header.text[pointer_tokens[0].start : pointer_tokens[-1].end].strip()
+            if pointer_tokens
+            else ""
+        )
         rest = part[name_index + 1 :]
+        array_parts: list[str] = []
+        r = 0
+        while r < len(rest):
+            token = rest[r]
+            if token.text == "[" and r + 1 < len(rest) and rest[r + 1].text == "[":
+                r = close_token(rest, r) + 1
+                continue
+            if token.text == "__attribute__" and r + 1 < len(rest) and rest[r + 1].text == "(":
+                r = close_token(rest, r + 1) + 1
+                continue
+            if token.text == "[":
+                close = close_token(rest, r)
+                array_parts.append(header.text[rest[r].start : rest[close].end])
+                r = close + 1
+                continue
+            break
+        rest = rest[r:]
+        name = part[name_index].text
+        field_type = _join_field_type(base_type, pointer_text, "".join(array_parts))
+        layout.fields.append((name, field_type, access))
         # 位域宽度，然后是可选的初始化器。
         # A bit-field width, then an optional initializer.
         if rest and rest[0].text == ":":

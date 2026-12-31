@@ -82,8 +82,118 @@ class Fields(TypeIndexTestCase):
         )
         types = {name: cpp_type for name, cpp_type, _ in entry.fields()}
         self.assertEqual(
-            (types["aligned"], types["ptr"], types["fn"], types["inner"], types["mode"]),
-            ("int", "int*", "std::function<int()>", "Inner", "Mode"),
+            (
+                types["aligned"],
+                types["arr"],
+                types["ptr"],
+                types["fn"],
+                types["inner"],
+                types["mode"],
+            ),
+            ("int", "int[3]", "int*", "std::function<int()>", "Inner", "Mode"),
+        )
+
+    def test_array_fields_keep_dimensions_and_defaults(self):
+        index = self.index(
+            "struct Item { int a = 1; int b = 2; };\n"
+            "class Holder {\n"
+            " public:\n"
+            "  static constexpr int kCount = 2;\n"
+            "  struct Param {\n"
+            "    Item items[kCount] = {{1, 2}, {3, 4}};\n"
+            "    int gains[3]{10, 20, 30};\n"
+            "    int grid[2][3] = {{1, 2, 3}, {4, 5, 6}};\n"
+            "    uint8_t buf[sizeof(int) * 2] = {};\n"
+            "    int tagged[2] [[maybe_unused]] = {7, 8};\n"
+            "    struct Inner { int y; } inners[2] = {{1}, {2}};\n"
+            "  };\n"
+            "};\n"
+        )
+        entry = index.resolve("Holder::Param")
+        self.assertEqual(
+            entry.fields(),
+            [
+                ("items", "Item[kCount]", "public"),
+                ("gains", "int[3]", "public"),
+                ("grid", "int[2][3]", "public"),
+                ("buf", "uint8_t[sizeof(int) * 2]", "public"),
+                ("tagged", "int[2]", "public"),
+                ("inners", "Inner[2]", "public"),
+            ],
+        )
+        self.assertEqual(
+            entry.layout().field_defaults,
+            {
+                "items": "{{1, 2}, {3, 4}}",
+                "gains": "{10, 20, 30}",
+                "grid": "{{1, 2, 3}, {4, 5, 6}}",
+                "buf": "{}",
+                "tagged": "{7, 8}",
+                "inners": "{{1}, {2}}",
+            },
+        )
+        self.assertEqual(
+            index.qualify_in("Item[kCount]", entry, "Holder::Param"),
+            "Item[Holder::kCount]",
+        )
+        self.assertEqual(
+            index.qualify_in("Inner[2]", entry, "Holder::Param"),
+            "Holder::Param::Inner[2]",
+        )
+        self.assertIsNone(index.resolve("Item[2]"))
+
+    def test_multi_declarator_fields_keep_per_declarator_modifiers(self):
+        entry = self.index(
+            "struct Item { int a = 1; };\n"
+            "struct Foo { int m; };\n"
+            "template <typename A, typename B> struct Tpl { int m; };\n"
+            "struct Mixed {\n"
+            "  Item* ptr = nullptr, single, items[2] = {{1}, {2}};\n"
+            "  Item first, *second = nullptr;\n"
+            "  const int * const cp = nullptr, cv = 1, &cr = cv;\n"
+            "  std::array<const Item*, 2>* tpl_ptr = nullptr, tpl_val;\n"
+            "  struct Inner { int y; } *in_ptr = nullptr, in_val;\n"
+            "  int Foo::* mp = nullptr, plain = 0;\n"
+            "  int Tpl<int, char>::* t_mp = nullptr, t_plain = 0;\n"
+            "};\n"
+        ).resolve("Mixed")
+        self.assertEqual(
+            entry.fields(),
+            [
+                ("ptr", "Item*", "public"),
+                ("single", "Item", "public"),
+                ("items", "Item[2]", "public"),
+                ("first", "Item", "public"),
+                ("second", "Item*", "public"),
+                ("cp", "const int* const", "public"),
+                ("cv", "const int", "public"),
+                ("cr", "const int&", "public"),
+                ("tpl_ptr", "std::array<const Item*, 2>*", "public"),
+                ("tpl_val", "std::array<const Item*, 2>", "public"),
+                ("in_ptr", "Inner*", "public"),
+                ("in_val", "Inner", "public"),
+                ("mp", "int Foo::*", "public"),
+                ("plain", "int", "public"),
+                ("t_mp", "int Tpl<int, char>::*", "public"),
+                ("t_plain", "int", "public"),
+            ],
+        )
+        self.assertEqual(
+            entry.layout().field_defaults,
+            {
+                "ptr": "nullptr",
+                "items": "{{1}, {2}}",
+                "second": "nullptr",
+                "cp": "nullptr",
+                "cv": "1",
+                "cr": "cv",
+                "tpl_ptr": "nullptr",
+                "in_ptr": "nullptr",
+                "mp": "nullptr",
+                "plain": "0",
+                "t_mp": "nullptr",
+                "t_plain": "0",
+            },
         )
 
     def test_default_member_initializer_texts(self):
