@@ -58,7 +58,7 @@ from xrobot.constructor_model import (
 )
 from xrobot.module_parser import module_interface, select_module
 from xrobot.project import atomic_write
-from xrobot.source_syntax import code_tokens
+from xrobot.source_syntax import code_tokens, parse_document
 from xrobot.type_index import ClassEntry, TypeIndex
 
 # 顶层列表项的 "- " 在 ruamel 写出时所在的列（indent 的 offset）。
@@ -726,12 +726,68 @@ def _rename_values(node, old: str, new: str) -> bool:
 # -- 填入默认值 / seeding (instance add, sync, Module compile probe) ----------------
 
 
+def _object_reference(text: str, members: set[str]) -> str | None:
+    """找出默认值中的 this 或明确的非静态成员名。
+    Find this or an unqualified non-static member name in a default initializer.
+    """
+    tokens = code_tokens(text)
+    if any(token.kind == "identifier" and token.text == "this" for token in tokens):
+        return "this"
+    candidates = [
+        token
+        for i, token in enumerate(tokens)
+        if token.kind == "identifier"
+        and token.text in members
+        and (not i or tokens[i - 1].text not in ("::", ".", "->", "template"))
+        and (i + 1 == len(tokens) or tokens[i + 1].text != "::")
+    ]
+    if not candidates:
+        return None
+    if not any(token.text == "[" for token in tokens):
+        return candidates[0].text
+
+    # Lambda 内的同名标识符可能是局部变量、形参或捕获名。
+    # An identifier inside a lambda may be a local, parameter, or capture name.
+    prefix = "auto value = "
+    if tokens[0].text == "{" and tokens[-1].text == "}":
+        # 把最外层列表作为实参列表解析，保留 token 的位置。
+        # Parse the outer initializer list as arguments, keeping token offsets.
+        prefix += "f"
+        text = text[: tokens[0].start] + "(" + text[tokens[0].end : tokens[-1].start] + ")"
+    doc = parse_document(prefix + text + ";")
+    lambdas = [
+        (node.span.start, node.child_by_field("body").span.end)
+        for node in doc.root.descendants(kinds={"lambda_expression"})
+    ]
+    return next(
+        (
+            token.text
+            for token in candidates
+            if not any(start <= token.span.start + len(prefix) < end for start, end in lambdas)
+        ),
+        None,
+    )
+
+
 def _field_default(entry: ClassEntry, name: str, index: TypeIndex, spelled: str) -> str | None:
     """字段的默认成员初始化，名字已限定；没有时为 None。
     A field's default member initializer with names qualified; None when it has none.
     """
     text = entry.layout().field_defaults.get(name)
-    return index.qualify_in(text, entry, spelled) if text is not None else None
+    if text is None:
+        return None
+    reference = _object_reference(text, {field for field, _, _ in entry.fields()})
+    if reference:
+        raise ConfigError(
+            tr(
+                f"{spelled}::{name}: cannot expand its default member initializer because "
+                f"'{reference}' refers to the object being initialized. Supply an explicit field "
+                f"value or use a complete C++ expression such as {spelled}{{}} for the parameter.",
+                f"{spelled}::{name}：默认成员初始化器中的 '{reference}' 引用了正在初始化的对象，"
+                f"无法自动展开。请为字段显式赋值，或为整个参数填写完整的 C++ 表达式，如 {spelled}{{}}。",
+            )
+        )
+    return index.qualify_in(text, entry, spelled)
 
 
 def seed_value(default, target: str | None, index: TypeIndex | None, scope: tuple = ()):

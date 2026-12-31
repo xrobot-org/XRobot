@@ -1224,6 +1224,17 @@ void XRobotCompileCheck()
 """,
         )
 
+    def test_probe_rejects_an_object_dependent_default_before_writing(self):
+        self.module(
+            "Foo",
+            "struct Param { int x = 1; int a[2] = {x, x}; };\n"
+            "class Foo { public: explicit Foo(Param param = {}) {} };",
+        )
+        out = self.tmp / "check.cpp"
+        with self.assertRaisesRegex(ConfigError, r"Param::a.*'x'.*Param\{\}"):
+            generate_compile_check("team/Foo", load_modules(self.project), out)
+        self.assertFalse(out.exists())
+
     def test_library_probe_includes_the_header_and_errors_leave_the_output_alone(self):
         self.module(
             "Lib",

@@ -328,6 +328,16 @@ class BMI088
 };
 ```
 
+自动展开参数时，字段的默认值不能依赖同一对象的其他非静态成员。例如 `int a[2] = {x, x};`
+中的 `x` 若是另一个字段，`instance add`、`sync` 补字段和 `check-module` 会报错。模块作者可以
+用独立的常量作默认值。手写配置时可将整个参数写成 `param: Param{}`，让 C++ 初始化各字段。
+
+When XRobot expands a parameter, each field default must be independent of the object's other
+non-static members. For example, if `x` is another field, `int a[2] = {x, x};` causes an error
+when `instance add`, `sync` or `check-module` needs to fill in `a`. Module authors can use
+constants instead. In a handwritten configuration, `param: Param{}` lets C++ initialize the
+whole parameter.
+
 `xrobot new-module` 可生成新模块的骨架，包括头文件、`CMakeLists.txt`、README 和 CI 配置。各模块的 CI
 均调用本仓库的 `.github/workflows/module-ci.yml`。
 

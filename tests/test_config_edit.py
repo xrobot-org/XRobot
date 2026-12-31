@@ -292,6 +292,56 @@ class AddInstance(EditTestCase):
         )
         self.assertEqual(config_edit.format_files([self.path], check=True), [])
 
+    def test_add_reports_defaults_that_refer_to_the_object(self):
+        for field, declaration, reference in (
+            ("a", "int a[2] = {x, x};", "x"),
+            ("y", "int y = x;", "x"),
+            ("y", "int y = this->x;", "this"),
+            ("y", "int y = this == nullptr;", "this"),
+            ("y", "int y = [](int x) { return x; }(x);", "x"),
+        ):
+            with self.subTest(declaration=declaration):
+                self.module(
+                    "Example",
+                    f"struct Param {{ int x = 1; {declaration} }};\n"
+                    "class Example { public: explicit Example(Param param = {}) {} };",
+                )
+                self.assertUnchangedOnError(
+                    f"Param::{field}: cannot expand its default member initializer because "
+                    f"'{reference}' refers to the object being initialized. Supply an explicit field "
+                    "value or use a complete C++ expression such as Param{} for the parameter.",
+                    self.add,
+                    "Example",
+                    "example",
+                )
+
+    def test_add_preserves_defaults_without_object_references(self):
+        self.module(
+            "Example",
+            "namespace values { struct Item { int x; }; inline constexpr int x = 3;\n"
+            "inline constexpr Item item{4}; inline constexpr auto ptr = &item; }\n"
+            "struct Param {\n"
+            "  int x = 1; int y = x; static constexpr int k = 2;\n"
+            "  int n = k + values::x + values::item.x + values::ptr->x;\n"
+            '  const char* label = "x this";\n'
+            "  int a[2] = {[] { int x = 4; return x; }(), [](int x) { return x; }(5)};\n"
+            "  int b = [](int x) { return x; }(4) + [](int x) { return x; }(5);\n"
+            "};\n"
+            "class Example { public: explicit Example(Param param = {.y = 9}) {} };",
+        )
+        self.add("Example", "example")
+        self.assertEqual(
+            self.instances()[-1]["args"][0]["param"],
+            {
+                "x": "1",
+                "y": "9",
+                "n": "Param::k + values::x + values::item.x + values::ptr->x",
+                "label": '"x this"',
+                "a": "{[] { int x = 4; return x; }(), [](int x) { return x; }(5)}",
+                "b": "[](int x) { return x; }(4) + [](int x) { return x; }(5)",
+            },
+        )
+
     def test_unfilled_dependencies_follow_the_rules_of_gen(self):
         # 以前参数类型取自最后一个有同名参数的构造函数，列出的候选与 gen 的不同。类内别名展开
         # 后比较；后面的实例不是候选。
@@ -849,6 +899,29 @@ class SyncConfig(EditTestCase):
             {"id": "1", "items": "{}", "gains": "{10, 20, 30}"},
         )
         self.assertEqual(config_edit.sync_config(self.path, modules, index), "")
+
+    def test_sync_reports_object_reference_only_when_filling_a_field(self):
+        self.module(
+            "Example",
+            "struct Param { int x = 1; int a[2] = {x, x}; };\n"
+            "class Example { public: explicit Example(Param param = {}) {} };",
+        )
+        prefix = "modules:\n  - module: team/Example\n    id: example\n    args:\n      - param: "
+        self.config(prefix + "{x: 7}\n")
+        modules, index = self.modules_and_index()
+        self.assertUnchangedOnError(
+            "Param::a: cannot expand its default member initializer because "
+            "'x' refers to the object being initialized. Supply an explicit field "
+            "value or use a complete C++ expression such as Param{} for the parameter.",
+            config_edit.sync_config,
+            self.path,
+            modules,
+            index,
+        )
+        for value in ("{x: 7, a: [8, 9]}", "Param{}"):
+            with self.subTest(value=value):
+                self.config(prefix + value + "\n")
+                self.assertEqual(config_edit.sync_config(self.path, modules, index), "")
 
 
 class ModulesYaml(TempDirTestCase):
