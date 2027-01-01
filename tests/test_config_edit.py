@@ -299,6 +299,19 @@ class AddInstance(EditTestCase):
             ("y", "int y = this->x;", "this"),
             ("y", "int y = this == nullptr;", "this"),
             ("y", "int y = [](int x) { return x; }(x);", "x"),
+            ("y", "int y = [v = x] { return v; }();", "x"),
+            ("y", "int y = [x = x] { return x; }();", "x"),
+            ("y", "int y = [=] { return x; }();", "x"),
+            ("y", "int y = [&] { return x; }();", "x"),
+            ("y", "int y = [&] { return [v = x] { return v; }(); }();", "x"),
+            ("y", "int y = [] { return sizeof(x); }();", "x"),
+            ("y", "int y = []() -> decltype(x) { return 1; }();", "x"),
+            ("y", "int y = [](decltype(&x) p) { return 1; }(nullptr);", "x"),
+            ("y", "int y = [&] { { int x = 4; } return x; }();", "x"),
+            ("y", "int y = [&] { auto a = x; int x = 4; return a; }();", "x"),
+            ("y", "int y = [&] { int A = 3; A * x; return 1; }();", "x"),
+            ("y", "int y = [&] { not x; return 1; }();", "x"),
+            ("y", "constexpr int scaled() const { return x * 2; } int y = scaled();", "scaled"),
         ):
             with self.subTest(declaration=declaration):
                 self.module(
@@ -309,7 +322,7 @@ class AddInstance(EditTestCase):
                 self.assertUnchangedOnError(
                     f"Param::{field}: cannot expand its default member initializer because "
                     f"'{reference}' refers to the object being initialized. Supply an explicit field "
-                    "value or use a complete C++ expression such as Param{} for the parameter.",
+                    "value or replace the Param mapping with a C++ expression such as Param{}.",
                     self.add,
                     "Example",
                     "example",
@@ -318,14 +331,24 @@ class AddInstance(EditTestCase):
     def test_add_preserves_defaults_without_object_references(self):
         self.module(
             "Example",
+            "#include <array>\n"
             "namespace values { struct Item { int x; }; inline constexpr int x = 3;\n"
             "inline constexpr Item item{4}; inline constexpr auto ptr = &item; }\n"
             "struct Param {\n"
             "  int x = 1; int y = x; static constexpr int k = 2;\n"
-            "  int n = k + values::x + values::item.x + values::ptr->x;\n"
+            "  [[nodiscard]] static constexpr int scaled() { return 2; }\n"
+            "  int n = k + values::x + values::item.x + values::ptr->x + scaled();\n"
             '  const char* label = "x this";\n'
             "  int a[2] = {[] { int x = 4; return x; }(), [](int x) { return x; }(5)};\n"
             "  int b = [](int x) { return x; }(4) + [](int x) { return x; }(5);\n"
+            "  std::array<int, 2> c = {{[]{ int x = 4; return x; }(), 5}};\n"
+            "  std::array<int, 1> d = std::array<int, 1>{[]{ int x = 4; return x; }()};\n"
+            "  int e = ![]{ int x = 0; return x; }();\n"
+            "  int f = true ? []{ int x = 4; return x; }() : 0;\n"
+            "  int g = []{ int x = 4; return [x] { return x; }(); }();\n"
+            "  int h = [x = 4] { return x; }();\n"
+            "  int i = [](int x) -> decltype(x) { return x; }(4);\n"
+            '  int j = []{ const char* s = "中文"; int x = 4; return s[0] ? x : 0; }();\n'
             "};\n"
             "class Example { public: explicit Example(Param param = {.y = 9}) {} };",
         )
@@ -335,11 +358,35 @@ class AddInstance(EditTestCase):
             {
                 "x": "1",
                 "y": "9",
-                "n": "Param::k + values::x + values::item.x + values::ptr->x",
+                "n": "Param::k + values::x + values::item.x + values::ptr->x + Param::scaled()",
                 "label": '"x this"',
                 "a": "{[] { int x = 4; return x; }(), [](int x) { return x; }(5)}",
                 "b": "[](int x) { return x; }(4) + [](int x) { return x; }(5)",
+                "c": "{{[]{ int x = 4; return x; }(), 5}}",
+                "d": "std::array<int, 1>{[]{ int x = 4; return x; }()}",
+                "e": "![]{ int x = 0; return x; }()",
+                "f": "true ? []{ int x = 4; return x; }() : 0",
+                "g": "[]{ int x = 4; return [x] { return x; }(); }()",
+                "h": "[x = 4] { return x; }()",
+                "i": "[](int x) -> decltype(x) { return x; }(4)",
+                "j": '[]{ const char* s = "中文"; int x = 4; return s[0] ? x : 0; }()',
             },
+        )
+
+    def test_add_reports_the_mapping_for_a_nested_default(self):
+        self.module(
+            "Example",
+            "struct Inner { int x = 1; int y = x; };\n"
+            "struct Outer { Inner inner = Inner{}; };\n"
+            "class Example { public: explicit Example(Outer param = {}) {} };",
+        )
+        self.assertUnchangedOnError(
+            "Inner::y: cannot expand its default member initializer because "
+            "'x' refers to the object being initialized. Supply an explicit field "
+            "value or replace the Inner mapping with a C++ expression such as Inner{}.",
+            self.add,
+            "Example",
+            "example",
         )
 
     def test_unfilled_dependencies_follow_the_rules_of_gen(self):
@@ -903,7 +950,7 @@ class SyncConfig(EditTestCase):
     def test_sync_reports_object_reference_only_when_filling_a_field(self):
         self.module(
             "Example",
-            "struct Param { int x = 1; int a[2] = {x, x}; };\n"
+            "struct Param { int x = 1; int a[2] = {[v = x] { return v; }(), 2}; };\n"
             "class Example { public: explicit Example(Param param = {}) {} };",
         )
         prefix = "modules:\n  - module: team/Example\n    id: example\n    args:\n      - param: "
@@ -912,7 +959,7 @@ class SyncConfig(EditTestCase):
         self.assertUnchangedOnError(
             "Param::a: cannot expand its default member initializer because "
             "'x' refers to the object being initialized. Supply an explicit field "
-            "value or use a complete C++ expression such as Param{} for the parameter.",
+            "value or replace the Param mapping with a C++ expression such as Param{}.",
             config_edit.sync_config,
             self.path,
             modules,

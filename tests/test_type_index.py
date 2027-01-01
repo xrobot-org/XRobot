@@ -233,6 +233,41 @@ class Fields(TypeIndexTestCase):
             ],
         )
 
+    def test_member_pointer_scopes_preserve_global_base_names(self):
+        entry = self.index(
+            "struct Foo {};\n"
+            "using U = int;\n"
+            "namespace ns { using U = int; struct Foo {}; }\n"
+            "struct Mixed {\n"
+            "  ::U Foo::*p, plain;\n"
+            "  const ::U Foo::*q, cplain;\n"
+            "  ::U const ::Foo::*r, cp;\n"
+            "  ::ns::U ns::Foo::*s, sp;\n"
+            "};\n"
+        ).resolve("Mixed")
+        self.assertEqual(
+            entry.fields(),
+            [
+                ("p", "::U Foo::*", "public"),
+                ("plain", "::U", "public"),
+                ("q", "const ::U Foo::*", "public"),
+                ("cplain", "const ::U", "public"),
+                ("r", "::U const ::Foo::*", "public"),
+                ("cp", "::U const", "public"),
+                ("s", "::ns::U ns::Foo::*", "public"),
+                ("sp", "::ns::U", "public"),
+            ],
+        )
+
+    def test_member_pointer_preserves_global_alias_with_global_pointer_scope(self):
+        # GCC 接受此写法。GCC accepts this spelling.
+        entry = self.index(
+            "struct Foo {}; using U = int; struct Mixed { ::U ::Foo::*p, plain; };"
+        ).resolve("Mixed")
+        self.assertEqual(
+            entry.fields(), [("p", "::U ::Foo::*", "public"), ("plain", "::U", "public")]
+        )
+
     def test_default_member_initializer_texts(self):
         defaults = self.index(FIELDS).resolve("ns::Fields").layout().field_defaults
         self.assertEqual(

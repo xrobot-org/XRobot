@@ -358,6 +358,7 @@ class _Layout:
         # (name, type spelling, access), and the text of default member initializers.
         self.fields: list[tuple[str, str, str]] = []
         self.field_defaults: dict[str, str] = {}
+        self.methods: set[str] = set()
         self.conditional_fields: list[str] = []
         self.has_union = False
         self.has_virtual = False
@@ -506,7 +507,11 @@ def _declared_name(member: Sequence[Token]) -> str | None:
         if token.text == "[":  # [[属性]] / [[attribute]]
             k = close_token(member, k) + 1
             continue
-        if token.text in ("alignas", "__attribute__") and k + 1 < len(member):
+        if (
+            token.text in ("alignas", "__attribute__", "decltype")
+            and k + 1 < len(member)
+            and member[k + 1].text == "("
+        ):
             k = close_token(member, k + 1) + 1
             continue
         if token.text == "operator":
@@ -593,23 +598,28 @@ def _classify(
     # Leading specifiers decide static members; functions have a top-level '(' before
     # any initializer.
     leading = set()
-    for t in texts:
-        if t in _SPECIFIERS:
-            leading.add(t)
-        elif t in ("[", "alignas", "__attribute__"):
-            continue
+    k = 0
+    while k < len(member):
+        token = texts[k]
+        if token in _SPECIFIERS:
+            leading.add(token)
+        elif token in ("[", "alignas", "__attribute__"):
+            k = close_token(member, k if token == "[" else k + 1)
         else:
             break
+        k += 1
     function = _is_function(member)
-    if "static" in leading or (namespace_scope and function):
+    if "static" in leading or function:
         name = _declared_name(member)
         if name is not None:
-            layout.names[name] = access
-    if "static" in leading or function:
+            if "static" in leading or namespace_scope:
+                layout.names[name] = access
+            else:
+                layout.methods.add(name)
         # 只有名字就是 OnMonitor 的成员函数声明或定义才算；其他成员函数的函数体里调用它不算。
         # Only a member function whose name is OnMonitor counts; a call to it inside the body
         # of another member function does not.
-        if access == "public" and function and _declared_name(member) == "OnMonitor":
+        if access == "public" and function and name == "OnMonitor":
             layout.monitor = "conditional" if header.conditional_depth(member[0]) else "public"
             layout.monitor_returns.append(_return_spelling(header, member))
         return
@@ -744,6 +754,8 @@ def _pointer_start(tokens: Sequence[Token]) -> int:
             # Walk back over Foo:: using the forward matches, so comparisons in template
             # arguments do not count as angle brackets.
             base = next(i for i, token in enumerate(tokens) if token.text not in _SPECIFIERS)
+            if tokens[base].text == "::":
+                base += 1
             start = n
             while start and tokens[start - 1].text == "::":
                 scope = groups.get(start - 2, start - 2)

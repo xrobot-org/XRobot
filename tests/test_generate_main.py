@@ -1227,7 +1227,7 @@ void XRobotCompileCheck()
     def test_probe_rejects_an_object_dependent_default_before_writing(self):
         self.module(
             "Foo",
-            "struct Param { int x = 1; int a[2] = {x, x}; };\n"
+            "struct Param { int x = 1; int a = [&] { return x; }(); };\n"
             "class Foo { public: explicit Foo(Param param = {}) {} };",
         )
         out = self.tmp / "check.cpp"

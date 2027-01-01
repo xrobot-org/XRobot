@@ -19,6 +19,7 @@ import difflib
 import hashlib
 import io
 import re
+from collections import defaultdict
 from pathlib import Path
 
 import yaml
@@ -32,6 +33,9 @@ from ruamel.yaml.scalarstring import (
     PlainScalarString,
     SingleQuotedScalarString,
 )
+from xr_syntax.core import SyntaxNode
+from xr_syntax.cpp.lexer import QUALIFIERS, STORAGE, TYPE_WORDS
+from xr_syntax.cpp.syntax_utils import declaration_name_element
 from xr_syntax.i18n import tr
 
 from xrobot.config import (
@@ -58,7 +62,7 @@ from xrobot.constructor_model import (
 )
 from xrobot.module_parser import module_interface, select_module
 from xrobot.project import atomic_write
-from xrobot.source_syntax import code_tokens, parse_document
+from xrobot.source_syntax import Token, close_token, code_tokens, parse_document, split_arguments
 from xrobot.type_index import ClassEntry, TypeIndex
 
 # 顶层列表项的 "- " 在 ruamel 写出时所在的列（indent 的 offset）。
@@ -745,46 +749,218 @@ def _object_reference(text: str, members: set[str]) -> str | None:
         return None
     if not any(token.text == "[" for token in tokens):
         return candidates[0].text
-
-    # Lambda 内的同名标识符可能是局部变量、形参或捕获名。
-    # An identifier inside a lambda may be a local, parameter, or capture name.
-    prefix = "auto value = "
-    if tokens[0].text == "{" and tokens[-1].text == "}":
-        # 把最外层列表作为实参列表解析，保留 token 的位置。
-        # Parse the outer initializer list as arguments, keeping token offsets.
-        prefix += "f"
-        text = text[: tokens[0].start] + "(" + text[tokens[0].end : tokens[-1].start] + ")"
-    doc = parse_document(prefix + text + ";")
-    lambdas = [
-        (node.span.start, node.child_by_field("body").span.end)
-        for node in doc.root.descendants(kinds={"lambda_expression"})
-    ]
+    shadows = _lambda_shadows(text, tokens, {token.text for token in candidates})
     return next(
         (
             token.text
             for token in candidates
-            if not any(start <= token.span.start + len(prefix) < end for start, end in lambdas)
+            if not any(
+                start <= token.span.start < end for start, end in shadows.get(token.text, ())
+            )
         ),
         None,
     )
+
+
+def _lambda_shadows(
+    text: str, tokens: list[Token], names: set[str]
+) -> dict[str, list[tuple[int, int]]]:
+    """按 UTF-8 字节偏移记录 lambda 中确定遮蔽成员名的区间。
+    Record UTF-8 byte ranges where lambda declarations are known to shadow member names.
+    """
+    ranges: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for opening, token in enumerate(tokens):
+        if token.text != "[":
+            continue
+        previous = tokens[opening - 1] if opening else None
+        if previous is not None and (
+            previous.text in ("]", "[", ")", ".", "->", "::")
+            or (
+                previous.kind in ("identifier", "number", "literal")
+                and previous.text
+                not in ("return", "co_return", "co_await", "throw", "not", "and", "or", "xor")
+            )
+        ):
+            continue
+        try:
+            capture_end = close_token(tokens, opening)
+            cursor = capture_end + 1
+            template = ""
+            parameters = "()"
+            if cursor < len(tokens) and tokens[cursor].text == "<":
+                end = close_token(tokens, cursor)
+                template = text[tokens[cursor].start : tokens[end].end]
+                cursor = end + 1
+            if cursor < len(tokens) and tokens[cursor].text == "(":
+                end = close_token(tokens, cursor)
+                parameters = text[tokens[cursor].start : tokens[end].end]
+                cursor = end + 1
+            body = _lambda_body(tokens, cursor)
+            if body is None:
+                continue
+            body_end = close_token(tokens, body)
+        except ValueError:
+            continue
+
+        # 用 xr-syntax 读取声明。lambda 在复杂表达式里可能没有 lambda_expression 节点。
+        # Read declarations with xr-syntax even when a composite expression has no lambda node.
+        prefix = f"void f{parameters} "
+        if template:
+            prefix = f"template {template} {prefix}"
+        source = prefix + text[tokens[body].start : tokens[body_end].end]
+        root = parse_document(source).root
+        body_offset = tokens[body].span.start - len(prefix.encode("utf-8"))
+
+        if parameters != "()":
+            params = root.first_descendant("parameter_list")
+            param_offset = tokens[cursor - 1].span.end - len(parameters.encode("utf-8"))
+            if isinstance(params, SyntaxNode):
+                _parameter_shadows(ranges, names, params, param_offset, tokens[body_end].span.end)
+        if template:
+            params = root.first_descendant("template_parameter_list")
+            if isinstance(params, SyntaxNode):
+                _parameter_shadows(
+                    ranges,
+                    names,
+                    params,
+                    tokens[capture_end + 1].span.start,
+                    tokens[body_end].span.end,
+                )
+
+        # init-capture 的初始化表达式查找外层名字，捕获名只保护函数体中的引用。
+        # Init-capture initializers use outer names. Capture bindings protect references in the body.
+        capture_text = text[token.end : tokens[capture_end].start]
+        capture_cursor = 0
+        try:
+            captures = split_arguments(capture_text)
+        except ValueError:
+            captures = []
+        for capture in captures:
+            position = capture_text.index(capture, capture_cursor)
+            capture_cursor = position + len(capture)
+            items = code_tokens(capture)
+            lead = next((i for i, item in enumerate(items) if item.text not in ("&", "...")), None)
+            if lead is None or lead + 1 >= len(items):
+                continue
+            item = items[lead]
+            if item.text in names and items[lead + 1].text in ("=", "(", "{"):
+                offset = token.span.end + len(capture_text[:position].encode("utf-8"))
+                ranges[item.text].extend(
+                    [
+                        (offset + item.span.start, offset + item.span.end),
+                        (tokens[body].span.start, tokens[body_end].span.end),
+                    ]
+                )
+
+        for statement in root.descendants("declaration_statement"):
+            scope = statement.parent
+            if scope.kind != "compound_statement" or not statement.named_children:
+                continue
+            declaration = statement.named_children[0]
+            declarator = declaration.child_by_field("declarator")
+            if not isinstance(declarator, SyntaxNode) or declarator.kind != "init_declarator":
+                continue
+            name = declarator.child_by_field("declarator")
+            if name is None or name.text not in names:
+                continue
+            # 像 Foo * x 和 not x 的语句也可能被解析为声明。
+            # The parser may also treat expressions like Foo * x and not x as declarations.
+            if code_tokens(declaration.text)[0].text not in TYPE_WORDS | QUALIFIERS | STORAGE | {
+                "constinit",
+                "constexpr",
+                "decltype",
+            }:
+                continue
+            value = declarator.child_by_field("value")
+            start = value.span.start if value is not None else declarator.span.end
+            ranges[name.text].extend(
+                [
+                    (body_offset + name.span.start, body_offset + name.span.end),
+                    (body_offset + start, body_offset + scope.span.end),
+                ]
+            )
+    return ranges
+
+
+def _lambda_body(tokens: list[Token], cursor: int) -> int | None:
+    """从 lambda 声明符中找函数体的左花括号。
+    Find the body opening after a lambda declarator.
+    """
+    if cursor == len(tokens) or tokens[cursor].text not in (
+        "{",
+        "mutable",
+        "constexpr",
+        "consteval",
+        "noexcept",
+        "->",
+        "requires",
+        "[",
+    ):
+        return None
+    while cursor < len(tokens):
+        text = tokens[cursor].text
+        if text == "{":
+            return cursor
+        if text in (";", "}", ")", "]", ","):
+            return None
+        if text in ("(", "[", "<"):
+            cursor = close_token(tokens, cursor)
+        cursor += 1
+    return None
+
+
+def _parameter_shadows(
+    ranges: dict[str, list[tuple[int, int]]],
+    names: set[str],
+    parameters: SyntaxNode,
+    offset: int,
+    end: int,
+) -> None:
+    """记录形参声明以及其后到 lambda 末尾的遮蔽范围。
+    Record parameter declarations and their scope through the end of the lambda.
+    """
+    shift = offset - parameters.span.start
+    for parameter in parameters.named_children:
+        name = declaration_name_element(parameter)
+        if name is None or name.text not in names:
+            continue
+        # xr-syntax 可能把 decltype(&x) 中的 x 当成参数名。
+        # xr-syntax can interpret x inside decltype(&x) as a parameter name.
+        tokens = code_tokens(parameter.text)
+        name_offset = name.span.start - parameter.span.start
+        if any(
+            token.text == "decltype"
+            and i + 1 < len(tokens)
+            and tokens[i + 1].text == "("
+            and tokens[i + 1].span.start < name_offset < tokens[close_token(tokens, i + 1)].span.end
+            for i, token in enumerate(tokens)
+        ):
+            continue
+        ranges[name.text].extend(
+            [
+                (shift + name.span.start, shift + name.span.end),
+                (shift + parameter.span.end, end),
+            ]
+        )
 
 
 def _field_default(entry: ClassEntry, name: str, index: TypeIndex, spelled: str) -> str | None:
     """字段的默认成员初始化，名字已限定；没有时为 None。
     A field's default member initializer with names qualified; None when it has none.
     """
-    text = entry.layout().field_defaults.get(name)
+    layout = entry.layout()
+    text = layout.field_defaults.get(name)
     if text is None:
         return None
-    reference = _object_reference(text, {field for field, _, _ in entry.fields()})
+    reference = _object_reference(text, {field for field, _, _ in layout.fields} | layout.methods)
     if reference:
         raise ConfigError(
             tr(
                 f"{spelled}::{name}: cannot expand its default member initializer because "
                 f"'{reference}' refers to the object being initialized. Supply an explicit field "
-                f"value or use a complete C++ expression such as {spelled}{{}} for the parameter.",
+                f"value or replace the {spelled} mapping with a C++ expression such as {spelled}{{}}.",
                 f"{spelled}::{name}：默认成员初始化器中的 '{reference}' 引用了正在初始化的对象，"
-                f"无法自动展开。请为字段显式赋值，或为整个参数填写完整的 C++ 表达式，如 {spelled}{{}}。",
+                f"无法自动展开。请为字段显式赋值，或用 C++ 表达式（如 {spelled}{{}}）替换 {spelled} 的映射。",
             )
         )
     return index.qualify_in(text, entry, spelled)
