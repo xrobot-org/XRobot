@@ -60,8 +60,7 @@ the command the gate error prints, such as
 `xrobot setup --update <Module> --context-ref refs/heads/dev`. A downstream pull request that
 references the upstream branch is re-run manually after the upstream merge.
 
-全部检查通过、并用 `tools/check_release.py` 核对验收记录（见下一节）后，按以下顺序发布。每一步
-依赖的东西都在它之前就位：
+验收记录经 `tools/check_release.py` 核对通过后（见下一节），按以下顺序发布。每一步依赖的东西都在它之前就位：
 
 1. LibXR：先在 master 上手动运行一次 “Build Docs Image” 工作流，并把 GHCR 上的 `libxr-docs`
    包设为公开（API 文档的部署任务拉取这个镜像）；然后从 dev 向 master 提交 PR 并合并，在合并
@@ -72,7 +71,7 @@ references the upstream branch is re-run manually after the upstream merge.
    是要发布的版本号。CodeGenerator 的发布工作流把 LibXR master 当时的提交写成默认检出的提交，
    所以这一步在 LibXR 合并之后。
 4. XRobot 把 `v1` 移到同一个提交。模块 CI 通过 `module-ci.yml@v1`、各平台 BSP 的 CI 通过
-   `bsp-stm32-ci.yml@v1`、`bsp-mspm0-ci.yml@v1` 与 `bsp-hpm-ci.yml@v1` 调用本仓库的共享工作流；共享工作流有不兼容的修改时改用 `v2`。注意 XRobot 的发版 tag（`v1`、`v1.x.y`）必须保持轻量标签，不能用附注标签（`git tag -a`），否则平台封装工作流跨仓嵌套调用 `./.github/workflows/bsp-ci.yml` 时会被 GitHub Actions 拒绝解析。
+   `bsp-stm32-ci.yml@v1`、`bsp-mspm0-ci.yml@v1`、`bsp-hpm-ci.yml@v1` 调用本仓库的共享工作流；共享工作流有不兼容的修改时改用 `v2`。`v1` 与 `v1.x.y` 使用轻量标签，不用 `git tag -a`，否则跨仓调用嵌套的 `./.github/workflows/bsp-ci.yml` 时 GitHub Actions 无法解析引用。
 5. 各模块在 dev 上把 CI 改为调用 `module-ci.yml@v1`（删去指向 dev 的 `xrobot-ref`、`libxr-ref`、
    `dependency-ref`），再从 dev 合入 master；模块源（catalog）随后合入 master 并重新部署。
 6. 各 BSP 在 dev 上把 LibXR 子模块更新到第 1 步合入的提交，CI 改为调用对应平台的共享工作流
@@ -83,14 +82,13 @@ references the upstream branch is re-run manually after the upstream merge.
    VS Code 扩展从 dev 合入 master，在合并提交上推送 tag `v` 加版本号（与 `package.json` 一致），
    Release 工作流打包 `.vsix` 并创建 GitHub Release；扩展随后上架 VS Code Marketplace。
 
-The release follows these steps in this order once every check has passed and
-`tools/check_release.py` has checked the acceptance record (next section); each step finds
-what it depends on already in place:
+Once `tools/check_release.py` passes on the acceptance record (next section), the release follows
+these steps in order; each step finds what it depends on already in place:
 
 1. LibXR: run the "Build Docs Image" workflow once on master and make the `libxr-docs` package on
    GHCR public (the API documentation deployment pulls this image); then merge a pull request
-   from dev into master and create a GitHub Release on the merge commit with the tag `V` plus
-   the version (such as `V2.0.0`).
+   from dev into master and create a GitHub Release on the merge commit with the tag `v` plus
+   the version (such as `v2.0.1`).
 2. xr-syntax is published when its version changed.
 3. CodeGenerator and XRobot merge dev into master; a GitHub Release on master with the tag `v`
    plus the version (such as `v1.0.0`) makes the publish workflow build the package and upload it
@@ -99,10 +97,9 @@ what it depends on already in place:
    the default checkout, so this step comes after the LibXR merge.
 4. XRobot moves `v1` to the same commit. Module CI calls this repository's shared workflows as
    `module-ci.yml@v1`, and BSP CI calls `bsp-stm32-ci.yml@v1`, `bsp-mspm0-ci.yml@v1`, or
-   `bsp-hpm-ci.yml@v1`; an incompatible change to a shared workflow moves to `v2`. Keep XRobot's
-   release tags (`v1`, `v1.x.y`) as lightweight tags rather than annotated tags (`git tag -a`),
-   because GitHub Actions rejects cross-repo nested `./.github/workflows/bsp-ci.yml` calls when the
-   caller tag resolves to a tag object.
+   `bsp-hpm-ci.yml@v1`; an incompatible change to a shared workflow moves to `v2`. Use lightweight
+   tags for `v1` and `v1.x.y` rather than `git tag -a`, or GitHub Actions cannot resolve the nested
+   cross-repo `./.github/workflows/bsp-ci.yml` call.
 5. Each Module switches its CI on dev to `module-ci.yml@v1` (dropping the `xrobot-ref`,
    `libxr-ref` and `dependency-ref` that point at dev) and then merges dev into master; the Module
    Sources (catalogs) then merge into master and are deployed again.
@@ -150,12 +147,11 @@ python tools/check_release.py --libxr ../libxr --xrobot . \
 }
 ```
 
-只有以下条件全部满足时核对才通过：每个仓库没有未提交的修改，且位于记录的提交；每个包
-`pyproject.toml` 中的版本等于记录的版本；两个包都锁定记录中的 xr-syntax 版本；每个检查项都是
-`pass`。记录中的检查结果由维护者根据各项检查填写。这个工具只做核对，构建、打 tag 和发布按上一节
-的步骤进行。
+`tools/check_release.py` 只读取验收记录做核对，记录中的提交和结果由维护者填写。只有以下条件全部满足时核对才通过：每个仓库没有未提交的修改，且位于记录的提交；每个包 `pyproject.toml` 中的版本等于记录的版本；两个包都锁定记录中的 xr-syntax 版本；`automatic`、`backends`、`packages`、`docs` 填 `pass`，先发布三个核心仓库、延后第 5–6 步迁移时，`modules` 和 `bsp` 填 `"deferred: <原因>"`。构建、打 tag 和发布按上一节的步骤进行。
 
-The check passes only when every checkout is clean and at the recorded commit, each package's
-`pyproject.toml` version equals the recorded version, both packages pin the recorded xr-syntax
-version, and every check is `pass`. A maintainer fills in the checks from their results. The
-tool only compares; building, tagging and publishing follow the steps of the previous section.
+`tools/check_release.py` only reads and checks the acceptance record; a maintainer fills in the
+commits and results. The check passes when every checkout is clean and at the recorded commit, each
+package's `pyproject.toml` version equals the recorded version, both packages pin the recorded
+xr-syntax version, `automatic`, `backends`, `packages`, and `docs` are `pass`, and `modules` and
+`bsp` are `pass` or (when releasing the three core repositories before steps 5–6)
+`"deferred: <reason>"`. Building, tagging and publishing follow the steps of the previous section.
