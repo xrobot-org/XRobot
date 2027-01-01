@@ -8,10 +8,10 @@ version = "1.0.2"
 description = "Source package resolution and static C++ application assembly for the XRobot ecosystem."
 requires-python = ">=3.10"
 authors = [
-    {name = "Xiao", email = "2592509183@qq.com"}
+    {name = "Xiao", email = "contact@xrobot.work"}
 ]
 maintainers = [
-    {name = "Xiao", email = "2592509183@qq.com"}
+    {name = "Xiao", email = "contact@xrobot.work"}
 ]
 readme = "README.md"
 license = "Apache-2.0"
