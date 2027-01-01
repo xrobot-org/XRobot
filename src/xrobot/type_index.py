@@ -21,12 +21,14 @@ import os
 import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Literal
 
 from xr_syntax.cpp import CppClassView
 from xr_syntax.i18n import tr
 
 from xrobot.project import path_order
 from xrobot.source_syntax import (
+    LambdaBindings,
     Token,
     close_token,
     code_tokens,
@@ -137,21 +139,40 @@ def _split_last(spelled: str) -> tuple[str, list[str] | None]:
     return outer, args
 
 
-def _replace_identifiers(text: str, replacements: dict[str, str]) -> str:
-    """替换 text 中未加限定的标识符。
-    Replace the unqualified identifiers of text.
+class UncertainName(ValueError):
+    """需要改写但绑定无法确认的标识符。
+    An identifier whose binding must be known before rewriting.
     """
+
+
+def _replace_identifiers(
+    text: str, replacements: dict[str, str], bindings: LambdaBindings
+) -> tuple[str, LambdaBindings]:
+    """替换未加限定的标识符，返回新文本和随替换移动的名字绑定位置。
+    Replace unqualified identifiers and return the new text and shifted name binding positions.
+    """
+    if not replacements:
+        return text, bindings
     items = code_tokens(text)
     edits = []
+    shifted: dict[int, Literal["local", "uncertain"]] = {}
+    offset = 0
     for i, token in enumerate(items):
-        if token.kind != "identifier" or token.text not in replacements:
+        binding = bindings.get(token.start)
+        if binding is not None:
+            shifted[token.start + offset] = binding
+        if binding == "local" or token.kind != "identifier" or token.text not in replacements:
             continue
-        if i and items[i - 1].text in ("::", ".", "->"):
+        if i and items[i - 1].text in ("::", ".", "->", "template"):
             continue
-        edits.append((token.start, token.end, replacements[token.text]))
+        if binding == "uncertain":
+            raise UncertainName(token.text)
+        replacement = replacements[token.text]
+        edits.append((token.start, token.end, replacement))
+        offset += len(replacement) - (token.end - token.start)
     for start, end, value in reversed(edits):
         text = text[:start] + value + text[end:]
-    return text
+    return text, shifted
 
 
 def _directive_words(node) -> list[str]:
@@ -592,8 +613,6 @@ def _classify(
         elif declarators and first == "enum":
             _record_fields(header, declarators, name or "int", access, layout)
         return
-    if "virtual" in texts:
-        layout.has_virtual = True
     # 前导说明符决定是否为静态成员；函数在初始化之前有顶层的 '('。
     # Leading specifiers decide static members; functions have a top-level '(' before
     # any initializer.
@@ -603,11 +622,17 @@ def _classify(
         token = texts[k]
         if token in _SPECIFIERS:
             leading.add(token)
-        elif token in ("[", "alignas", "__attribute__"):
-            k = close_token(member, k if token == "[" else k + 1)
+        elif token == "[" and k + 1 < len(member) and texts[k + 1] == "[":
+            k = close_token(member, k)
+        elif token in ("alignas", "__attribute__") and k + 1 < len(member) and texts[k + 1] == "(":
+            k = close_token(member, k + 1)
         else:
             break
         k += 1
+    if k < len(member) and texts[k] == "friend":
+        return
+    if "virtual" in texts:
+        layout.has_virtual = True
     function = _is_function(member)
     if "static" in leading or function:
         name = _declared_name(member)
@@ -1348,7 +1373,14 @@ class TypeIndex:
                 return found, certain
         return None, True
 
-    def qualify_in(self, spelling: str, entry: ClassEntry, entry_spelled: str) -> str:
+    def qualify_in(
+        self,
+        spelling: str,
+        entry: ClassEntry,
+        entry_spelled: str,
+        *,
+        bindings: LambdaBindings | None = None,
+    ) -> str:
         """给 spelling 中在 entry 所在类/命名空间链上声明的名字加上限定。
         Qualify the names in spelling that are declared in entry's class/namespace chain.
 
@@ -1358,6 +1390,9 @@ class TypeIndex:
                 How generated code names entry; it may carry template arguments (e.g.
                 Outer<T>::Param), which replace the template parameters of the enclosing
                 class templates.
+            bindings: 原文中 lambda 名字的位置。局部名保留，无法确认的名字不能改写。
+                Offsets of lambda names in the original text. Local names stay as written.
+                A name with uncertain binding cannot be rewritten.
         """
         # 每项为 (声明的名字, 写出的前缀)，由内向外。
         # Each item is (declared names, spelled prefix), innermost first.
@@ -1376,16 +1411,19 @@ class TypeIndex:
                 scopes.append((self._namespace_names.get(path, set()), "::".join(path)))
             path = path[:-1]
             spelled = outer or "::".join(path)
-        spelling = _replace_identifiers(spelling, replacements)
+        spelling, bindings = _replace_identifiers(spelling, replacements, bindings or {})
         items = code_tokens(spelling)
         edits = []
         for i, token in enumerate(items):
-            if token.kind != "identifier":
+            binding = bindings.get(token.start)
+            if token.kind != "identifier" or binding == "local":
                 continue
-            if i and items[i - 1].text in ("::", ".", "->"):
+            if i and items[i - 1].text in ("::", ".", "->", "template"):
                 continue
             for names, prefix in scopes:
                 if token.text in names and prefix:
+                    if binding == "uncertain":
+                        raise UncertainName(token.text)
                     edits.append((token.start, token.end, prefix + "::" + token.text))
                     break
         for start, end, text in reversed(edits):

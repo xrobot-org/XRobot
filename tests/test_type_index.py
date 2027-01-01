@@ -268,6 +268,23 @@ class Fields(TypeIndexTestCase):
             entry.fields(), [("p", "::U ::Foo::*", "public"), ("plain", "::U", "public")]
         )
 
+    def test_prefixed_friend_function_is_not_a_member(self):
+        index = self.index(
+            "namespace motor { constexpr int helper(int); "
+            "struct Param { int x = 1; constexpr friend int helper(int v) { return v * 2; } "
+            "int y = helper(3); int member() const { return x; } }; }"
+        )
+        entry = index.resolve("motor::Param")
+        self.assertTrue(entry.is_aggregate())
+        self.assertEqual(entry.layout().methods, {"member"})
+        self.assertEqual(index.qualify_in("helper(3)", entry, "motor::Param"), "motor::helper(3)")
+
+    def test_attribute_keyword_without_arguments_does_not_stop_layout_scanning(self):
+        entry = self.index(
+            "struct Fields { int first; __attribute__; alignas; __attribute__ int last; };"
+        ).resolve("Fields")
+        self.assertEqual(entry.fields()[-1][0], "last")
+
     def test_default_member_initializer_texts(self):
         defaults = self.index(FIELDS).resolve("ns::Fields").layout().field_defaults
         self.assertEqual(

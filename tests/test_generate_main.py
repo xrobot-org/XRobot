@@ -1281,6 +1281,100 @@ class GeneratedCpp(CxxMixin, BspTestCase):
         self.assertIn(".mode = qux::A", generate(self.project, config))
         self.compile(execute=False)
 
+    def test_seeded_lambda_defaults_do_not_qualify_local_names(self):
+        self.module(
+            "Example",
+            """#include <cassert>
+namespace motor {
+inline constexpr int gain = 3;
+template <int Count>
+struct Param {
+  static constexpr int k = 2;
+  int a = [](int k) { return k + 1; }(k);
+  int b = [](int gain) { return gain * 2; }(gain);
+  int c = [] { int k = 4; return k; }();
+  int d = [k = 4]{ return k; }();
+  int e = [k = k] { return k; }();
+  int f = Count + [](int k) { return k; }(k);
+};
+}
+class Example {
+ public:
+  explicit Example(motor::Param<12> param = {}) {
+    assert(param.a == 3 && param.b == 6 && param.c == 4 && param.d == 4);
+    assert(param.e == 2 && param.f == 14);
+  }
+};""",
+        )
+        config = self.config("modules: []\n")
+        modules = load_modules(self.project)
+        config_edit.add_instance(
+            config,
+            "Example",
+            modules,
+            TypeIndex.for_modules(modules),
+            "example",
+            "User/xrobot.yaml",
+        )
+        yaml = config.read_text(encoding="utf-8")
+        self.assertIn("[k = motor::Param<12>::k] { return k; }()", yaml)
+        self.assertIn("12 + [](int k) { return k; }(motor::Param<12>::k)", yaml)
+        generate(self.project, config)
+        self.compile()
+
+    def test_seeded_defaults_preserve_qualified_template_members(self):
+        self.module(
+            "Example",
+            """#include <cassert>
+template <class T> struct Holder {
+  template <class U> static constexpr int Inner = 5;
+};
+template <class T> struct Param {
+  struct Inner {};
+  int n = Holder<T>::template Inner<int>;
+};
+template <class Inner> struct TemplateParam {
+  int n = Holder<Inner>::template Inner<int>;
+};
+class Example {
+ public:
+  explicit Example(Param<int> p = {}, TemplateParam<long> q = {}) {
+    assert(p.n == 5 && q.n == 5);
+  }
+};""",
+        )
+        config = self.config("modules: []\n")
+        modules = load_modules(self.project)
+        config_edit.add_instance(
+            config,
+            "Example",
+            modules,
+            TypeIndex.for_modules(modules),
+            "example",
+            "User/xrobot.yaml",
+        )
+        yaml = config.read_text(encoding="utf-8")
+        self.assertIn("Holder<int>::template Inner<int>", yaml)
+        self.assertIn("Holder<long>::template Inner<int>", yaml)
+        generate(self.project, config)
+        self.compile()
+
+    def test_compile_check_accepts_prefixed_friend_and_typed_empty_nested_default(self):
+        self.module(
+            "Example",
+            "namespace motor { constexpr int helper(int); "
+            "struct Inner { int x = 1; int y = x; }; "
+            "struct Outer { Inner inner = Inner{}; "
+            "constexpr friend int helper(int v) { return v * 2; } int n = helper(3); }; } "
+            "class Example { public: explicit Example(motor::Outer param = {}) { (void)param; } };",
+        )
+        source = self.root / "User" / "probe.cpp"
+        modules = load_modules(self.project)
+        code = generate_compile_check("team/Example", modules, source)
+        self.assertIn(".inner = motor::Inner{}", code)
+        self.assertIn(".n = motor::helper(3)", code)
+        self.compile(source, execute=False)
+
     def test_static_config_lifetime_nested_values_and_pointer_binding(self):
         self.module(
             "Foo",

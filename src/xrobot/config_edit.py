@@ -19,7 +19,6 @@ import difflib
 import hashlib
 import io
 import re
-from collections import defaultdict
 from pathlib import Path
 
 import yaml
@@ -33,9 +32,6 @@ from ruamel.yaml.scalarstring import (
     PlainScalarString,
     SingleQuotedScalarString,
 )
-from xr_syntax.core import SyntaxNode
-from xr_syntax.cpp.lexer import QUALIFIERS, STORAGE, TYPE_WORDS
-from xr_syntax.cpp.syntax_utils import declaration_name_element
 from xr_syntax.i18n import tr
 
 from xrobot.config import (
@@ -62,8 +58,8 @@ from xrobot.constructor_model import (
 )
 from xrobot.module_parser import module_interface, select_module
 from xrobot.project import atomic_write
-from xrobot.source_syntax import Token, close_token, code_tokens, parse_document, split_arguments
-from xrobot.type_index import ClassEntry, TypeIndex
+from xrobot.source_syntax import LambdaBindings, Token, code_tokens, lambda_bindings
+from xrobot.type_index import ClassEntry, TypeIndex, UncertainName
 
 # 顶层列表项的 "- " 在 ruamel 写出时所在的列（indent 的 offset）。
 # The column of a top-level list item's "- " as ruamel writes it (the indent offset).
@@ -730,218 +726,26 @@ def _rename_values(node, old: str, new: str) -> bool:
 # -- 填入默认值 / seeding (instance add, sync, Module compile probe) ----------------
 
 
-def _object_reference(text: str, members: set[str]) -> str | None:
-    """找出默认值中的 this 或明确的非静态成员名。
-    Find this or an unqualified non-static member name in a default initializer.
+def _object_reference(
+    tokens: list[Token], members: set[str], bindings: LambdaBindings
+) -> str | None:
+    """找出默认值中的 this 或未被局部声明遮蔽的非静态成员名。
+    Find this or a non-static member name that is not shadowed by a local declaration.
     """
-    tokens = code_tokens(text)
     if any(token.kind == "identifier" and token.text == "this" for token in tokens):
         return "this"
-    candidates = [
-        token
-        for i, token in enumerate(tokens)
-        if token.kind == "identifier"
-        and token.text in members
-        and (not i or tokens[i - 1].text not in ("::", ".", "->", "template"))
-        and (i + 1 == len(tokens) or tokens[i + 1].text != "::")
-    ]
-    if not candidates:
-        return None
-    if not any(token.text == "[" for token in tokens):
-        return candidates[0].text
-    shadows = _lambda_shadows(text, tokens, {token.text for token in candidates})
     return next(
         (
             token.text
-            for token in candidates
-            if not any(
-                start <= token.span.start < end for start, end in shadows.get(token.text, ())
-            )
+            for i, token in enumerate(tokens)
+            if token.kind == "identifier"
+            and token.text in members
+            and bindings.get(token.start) != "local"
+            and (not i or tokens[i - 1].text not in ("::", ".", "->", "template"))
+            and (i + 1 == len(tokens) or tokens[i + 1].text != "::")
         ),
         None,
     )
-
-
-def _lambda_shadows(
-    text: str, tokens: list[Token], names: set[str]
-) -> dict[str, list[tuple[int, int]]]:
-    """按 UTF-8 字节偏移记录 lambda 中确定遮蔽成员名的区间。
-    Record UTF-8 byte ranges where lambda declarations are known to shadow member names.
-    """
-    ranges: dict[str, list[tuple[int, int]]] = defaultdict(list)
-    for opening, token in enumerate(tokens):
-        if token.text != "[":
-            continue
-        previous = tokens[opening - 1] if opening else None
-        if previous is not None and (
-            previous.text in ("]", "[", ")", ".", "->", "::")
-            or (
-                previous.kind in ("identifier", "number", "literal")
-                and previous.text
-                not in ("return", "co_return", "co_await", "throw", "not", "and", "or", "xor")
-            )
-        ):
-            continue
-        try:
-            capture_end = close_token(tokens, opening)
-            cursor = capture_end + 1
-            template = ""
-            parameters = "()"
-            if cursor < len(tokens) and tokens[cursor].text == "<":
-                end = close_token(tokens, cursor)
-                template = text[tokens[cursor].start : tokens[end].end]
-                cursor = end + 1
-            if cursor < len(tokens) and tokens[cursor].text == "(":
-                end = close_token(tokens, cursor)
-                parameters = text[tokens[cursor].start : tokens[end].end]
-                cursor = end + 1
-            body = _lambda_body(tokens, cursor)
-            if body is None:
-                continue
-            body_end = close_token(tokens, body)
-        except ValueError:
-            continue
-
-        # 用 xr-syntax 读取声明。lambda 在复杂表达式里可能没有 lambda_expression 节点。
-        # Read declarations with xr-syntax even when a composite expression has no lambda node.
-        prefix = f"void f{parameters} "
-        if template:
-            prefix = f"template {template} {prefix}"
-        source = prefix + text[tokens[body].start : tokens[body_end].end]
-        root = parse_document(source).root
-        body_offset = tokens[body].span.start - len(prefix.encode("utf-8"))
-
-        if parameters != "()":
-            params = root.first_descendant("parameter_list")
-            param_offset = tokens[cursor - 1].span.end - len(parameters.encode("utf-8"))
-            if isinstance(params, SyntaxNode):
-                _parameter_shadows(ranges, names, params, param_offset, tokens[body_end].span.end)
-        if template:
-            params = root.first_descendant("template_parameter_list")
-            if isinstance(params, SyntaxNode):
-                _parameter_shadows(
-                    ranges,
-                    names,
-                    params,
-                    tokens[capture_end + 1].span.start,
-                    tokens[body_end].span.end,
-                )
-
-        # init-capture 的初始化表达式查找外层名字，捕获名只保护函数体中的引用。
-        # Init-capture initializers use outer names. Capture bindings protect references in the body.
-        capture_text = text[token.end : tokens[capture_end].start]
-        capture_cursor = 0
-        try:
-            captures = split_arguments(capture_text)
-        except ValueError:
-            captures = []
-        for capture in captures:
-            position = capture_text.index(capture, capture_cursor)
-            capture_cursor = position + len(capture)
-            items = code_tokens(capture)
-            lead = next((i for i, item in enumerate(items) if item.text not in ("&", "...")), None)
-            if lead is None or lead + 1 >= len(items):
-                continue
-            item = items[lead]
-            if item.text in names and items[lead + 1].text in ("=", "(", "{"):
-                offset = token.span.end + len(capture_text[:position].encode("utf-8"))
-                ranges[item.text].extend(
-                    [
-                        (offset + item.span.start, offset + item.span.end),
-                        (tokens[body].span.start, tokens[body_end].span.end),
-                    ]
-                )
-
-        for statement in root.descendants("declaration_statement"):
-            scope = statement.parent
-            if scope.kind != "compound_statement" or not statement.named_children:
-                continue
-            declaration = statement.named_children[0]
-            declarator = declaration.child_by_field("declarator")
-            if not isinstance(declarator, SyntaxNode) or declarator.kind != "init_declarator":
-                continue
-            name = declarator.child_by_field("declarator")
-            if name is None or name.text not in names:
-                continue
-            # 像 Foo * x 和 not x 的语句也可能被解析为声明。
-            # The parser may also treat expressions like Foo * x and not x as declarations.
-            if code_tokens(declaration.text)[0].text not in TYPE_WORDS | QUALIFIERS | STORAGE | {
-                "constinit",
-                "constexpr",
-                "decltype",
-            }:
-                continue
-            value = declarator.child_by_field("value")
-            start = value.span.start if value is not None else declarator.span.end
-            ranges[name.text].extend(
-                [
-                    (body_offset + name.span.start, body_offset + name.span.end),
-                    (body_offset + start, body_offset + scope.span.end),
-                ]
-            )
-    return ranges
-
-
-def _lambda_body(tokens: list[Token], cursor: int) -> int | None:
-    """从 lambda 声明符中找函数体的左花括号。
-    Find the body opening after a lambda declarator.
-    """
-    if cursor == len(tokens) or tokens[cursor].text not in (
-        "{",
-        "mutable",
-        "constexpr",
-        "consteval",
-        "noexcept",
-        "->",
-        "requires",
-        "[",
-    ):
-        return None
-    while cursor < len(tokens):
-        text = tokens[cursor].text
-        if text == "{":
-            return cursor
-        if text in (";", "}", ")", "]", ","):
-            return None
-        if text in ("(", "[", "<"):
-            cursor = close_token(tokens, cursor)
-        cursor += 1
-    return None
-
-
-def _parameter_shadows(
-    ranges: dict[str, list[tuple[int, int]]],
-    names: set[str],
-    parameters: SyntaxNode,
-    offset: int,
-    end: int,
-) -> None:
-    """记录形参声明以及其后到 lambda 末尾的遮蔽范围。
-    Record parameter declarations and their scope through the end of the lambda.
-    """
-    shift = offset - parameters.span.start
-    for parameter in parameters.named_children:
-        name = declaration_name_element(parameter)
-        if name is None or name.text not in names:
-            continue
-        # xr-syntax 可能把 decltype(&x) 中的 x 当成参数名。
-        # xr-syntax can interpret x inside decltype(&x) as a parameter name.
-        tokens = code_tokens(parameter.text)
-        name_offset = name.span.start - parameter.span.start
-        if any(
-            token.text == "decltype"
-            and i + 1 < len(tokens)
-            and tokens[i + 1].text == "("
-            and tokens[i + 1].span.start < name_offset < tokens[close_token(tokens, i + 1)].span.end
-            for i, token in enumerate(tokens)
-        ):
-            continue
-        ranges[name.text].extend(
-            [
-                (shift + name.span.start, shift + name.span.end),
-                (shift + parameter.span.end, end),
-            ]
-        )
 
 
 def _field_default(entry: ClassEntry, name: str, index: TypeIndex, spelled: str) -> str | None:
@@ -952,7 +756,10 @@ def _field_default(entry: ClassEntry, name: str, index: TypeIndex, spelled: str)
     text = layout.field_defaults.get(name)
     if text is None:
         return None
-    reference = _object_reference(text, {field for field, _, _ in layout.fields} | layout.methods)
+    tokens = code_tokens(text)
+    bindings = lambda_bindings(text, tokens) if any(token.text == "[" for token in tokens) else {}
+    members = {field for field, _, _ in layout.fields} | layout.methods
+    reference = _object_reference(tokens, members, bindings)
     if reference:
         raise ConfigError(
             tr(
@@ -963,24 +770,40 @@ def _field_default(entry: ClassEntry, name: str, index: TypeIndex, spelled: str)
                 f"无法自动展开。请为字段显式赋值，或用 C++ 表达式（如 {spelled}{{}}）替换 {spelled} 的映射。",
             )
         )
-    return index.qualify_in(text, entry, spelled)
+    try:
+        return index.qualify_in(text, entry, spelled, bindings=bindings)
+    except UncertainName as error:
+        raise ConfigError(
+            tr(
+                f"{spelled}::{name}: cannot safely qualify '{error}' in the default member "
+                "initializer. Supply an explicit field value or replace the "
+                f"{spelled} mapping with a C++ expression such as {spelled}{{}}.",
+                f"{spelled}::{name}：无法安全地限定默认成员初始化器中的 '{error}'。"
+                f"请为字段显式赋值，或用 C++ 表达式（如 {spelled}{{}}）替换 {spelled} 的映射。",
+            )
+        ) from None
 
 
-def seed_value(default, target: str | None, index: TypeIndex | None, scope: tuple = ()):
+def seed_value(
+    default, target: str | None, index: TypeIndex | None, scope: tuple = (), *, field: bool = False
+):
     """由源码中的默认值得到配置值。
     The configuration value for a default taken from the source.
 
     默认值是 {} 或指定初始化器、类型是索引中的聚合体时，写成完整映射：按顺序列出全部字段，
     每个字段取给出的值或默认成员初始化，都没有时为 {}。类型不在索引中时，按位置的初始化器
-    写成 C++ 代码，其他默认值（工厂函数、常量、转换）原样保留。
+    写成 C++ 代码。嵌套字段的带类型空初始化器及其他默认值（工厂函数、常量、转换）原样保留。
     For a {} or designated default of an aggregate in the index, the value is a complete
     mapping: every field in order, each with the given value or its default member
     initializer, else {}. For a type outside the index, a positional initializer is written
-    as C++ code; any other default (factory calls, constants, casts) is kept as written.
+    as C++ code. A nested field's typed empty initializer and any other default (factory
+    calls, constants, casts) is kept as written.
     """
     if default is None:
         return None
     tree = initializer_tree(default, target) if isinstance(default, str) else default
+    if field and tree == [] and isinstance(default, str) and code_tokens(default)[0].text != "{":
+        return default
     entry = index.resolve(target, scope) if index is not None and target else None
     if (
         entry is not None
@@ -994,12 +817,9 @@ def seed_value(default, target: str | None, index: TypeIndex | None, scope: tupl
         for name, cpp_type, _ in entry.fields():
             field_type = index.qualify_in(cpp_type, entry, spelled)
             value = given[name] if name in given else _field_default(entry, name, index, spelled)
-            if isinstance(value, (dict, list)) or value is None or isinstance(value, str):
-                child = seed_value(
-                    value if value is not None else "{}", field_type, index, entry.path
-                )
-            else:
-                child = value
+            child = seed_value(
+                value if value is not None else "{}", field_type, index, entry.path, field=True
+            )
             result[name] = child if child is not None else "{}"
         return result
     if isinstance(tree, dict):
@@ -1409,7 +1229,13 @@ def _sync_mapping(
             value.insert(
                 position,
                 name,
-                seed_value(default if default is not None else "{}", field_type, index, entry.path)
+                seed_value(
+                    default if default is not None else "{}",
+                    field_type,
+                    index,
+                    entry.path,
+                    field=True,
+                )
                 or "{}",
             )
             changed = True

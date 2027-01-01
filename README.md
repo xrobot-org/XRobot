@@ -330,13 +330,18 @@ class BMI088
 
 自动展开参数时，字段的默认值必须独立于同一对象的非静态成员。`instance add`、`sync` 补字段和
 `check-module` 遇到未限定的字段或非静态成员函数引用会报错，Lambda 捕获和函数体中的同类引用也适用。
-模块作者可以使用独立的常量作为默认值。手写配置时，可以显式填写字段，也可以用 C++ 表达式
-替换对应的映射，例如 `param: Param{}` 或嵌套字段 `inner: Inner{}`。
+Lambda 中需要补限定或替换模板实参的名字，如果绑定无法确认，也会报错。模块作者可以使用独立的常量作为默认值。
+嵌套字段的带类型空初始化器（如 `Inner{}`）保留为 C++ 表达式。
+手写配置时，可以显式填写字段，也可以用 C++ 表达式替换对应的映射，例如 `param: Param{}`
+或嵌套字段 `inner: Inner{}`。
 
 When XRobot expands a parameter, the field defaults must be independent of the object's
 non-static members. `instance add`, `sync` when filling fields, and `check-module` report
 unqualified references to fields or non-static member functions, including references in lambda
-captures and bodies. Module authors can use independent constants as defaults. In a handwritten
+captures and bodies. They also report lambda names whose binding cannot be confirmed before
+adding a qualifier or substituting a template argument. Module authors can use independent
+constants as defaults. A typed empty
+initializer such as `Inner{}` for a nested field is kept as a C++ expression. In a handwritten
 configuration, supply explicit field values or replace the corresponding mapping with a C++
 expression, for example `param: Param{}` or a nested `inner: Inner{}`.
 

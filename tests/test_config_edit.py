@@ -9,6 +9,7 @@ from fixtures import BspTestCase, TempDirTestCase
 
 from xrobot import config_edit
 from xrobot.config import ConfigError, load_config, parse_yaml
+from xrobot.describe import describe
 from xrobot.generate_main import load_modules
 from xrobot.type_index import TypeIndex
 
@@ -373,11 +374,11 @@ class AddInstance(EditTestCase):
             },
         )
 
-    def test_add_reports_the_mapping_for_a_nested_default(self):
+    def test_add_reports_the_mapping_for_an_untyped_nested_default(self):
         self.module(
             "Example",
             "struct Inner { int x = 1; int y = x; };\n"
-            "struct Outer { Inner inner = Inner{}; };\n"
+            "struct Outer { Inner inner = {}; };\n"
             "class Example { public: explicit Example(Outer param = {}) {} };",
         )
         self.assertUnchangedOnError(
@@ -387,6 +388,75 @@ class AddInstance(EditTestCase):
             self.add,
             "Example",
             "example",
+        )
+
+    def test_add_rejects_qualifying_an_uncertain_lambda_name(self):
+        for header, cpp_type, declaration, name in (
+            (
+                "namespace motor { inline constexpr int k = 2; struct Param",
+                "motor::Param",
+                "int n = [] { if (int k = 1) { return k; } return k; }();",
+                "k",
+            ),
+            (
+                "namespace motor { template <int Gain> struct Param",
+                "motor::Param<2>",
+                "int n = [] { return Gain; }();",
+                "Gain",
+            ),
+        ):
+            with self.subTest(declaration=declaration):
+                self.module(
+                    "Example",
+                    f"{header} {{ {declaration} }}; }}\n"
+                    f"class Example {{ public: explicit Example({cpp_type} param = {{}}) {{}} }};",
+                )
+                self.assertUnchangedOnError(
+                    f"{cpp_type}::n: cannot safely qualify '{name}' in the default member "
+                    "initializer. Supply an explicit field value or replace the "
+                    f"{cpp_type} mapping with a C++ expression such as {cpp_type}{{}}.",
+                    self.add,
+                    "Example",
+                    "example",
+                )
+
+    def test_typed_empty_nested_default_stays_cpp_in_add_sync_format_and_describe(self):
+        self.module(
+            "Example",
+            "struct Inner { int x = 1; int y = x; };\n"
+            "struct Outer { Inner inner = Inner{}; int other = 3; };\n"
+            "class Example { public: explicit Example(Outer param = {}) {} };",
+        )
+        self.config("modules: []\n")
+        self.add("Example", "example")
+        args = [{"param": {"inner": "Inner{}", "other": "3"}}]
+        self.assertEqual(self.instances()[0]["args"], args)
+        types = describe(self.project)["types"]
+        self.assertEqual(types["Outer"]["fields"][0]["default"], "Inner{}")
+        self.assertEqual(types["Inner"]["fields"][1]["default"], "x")
+
+        self.config(
+            "modules:\n  - module: team/Example\n    id: example\n"
+            "    args:\n      - param: {other: 3}\n"
+        )
+        modules, index = self.modules_and_index()
+        self.assertTrue(config_edit.sync_config(self.path, modules, index))
+        self.assertEqual(self.instances()[0]["args"], args)
+        self.assertEqual(config_edit.sync_config(self.path, modules, index), "")
+        self.assertEqual(config_edit.format_files([self.path], check=True), [])
+        self.assertIn(".inner = Inner{}", self.generate())
+
+    def test_prefixed_friend_function_default_uses_namespace_function(self):
+        self.module(
+            "Example",
+            "namespace motor { constexpr int helper(int);\n"
+            "struct Param { int x = 1; constexpr friend int helper(int v) { return v * 2; }\n"
+            "  int y = helper(3); }; }\n"
+            "class Example { public: explicit Example(motor::Param param = {}) {} };",
+        )
+        self.add("Example", "example")
+        self.assertEqual(
+            self.instances()[-1]["args"], [{"param": {"x": "1", "y": "motor::helper(3)"}}]
         )
 
     def test_unfilled_dependencies_follow_the_rules_of_gen(self):
