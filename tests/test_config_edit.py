@@ -9,6 +9,7 @@ from fixtures import BspTestCase, TempDirTestCase
 
 from xrobot import config_edit
 from xrobot.config import ConfigError, load_config, parse_yaml
+from xrobot.describe import describe
 from xrobot.generate_main import load_modules
 from xrobot.type_index import TypeIndex
 
@@ -291,6 +292,172 @@ class AddInstance(EditTestCase):
             ],
         )
         self.assertEqual(config_edit.format_files([self.path], check=True), [])
+
+    def test_add_reports_defaults_that_refer_to_the_object(self):
+        for field, declaration, reference in (
+            ("a", "int a[2] = {x, x};", "x"),
+            ("y", "int y = x;", "x"),
+            ("y", "int y = this->x;", "this"),
+            ("y", "int y = this == nullptr;", "this"),
+            ("y", "int y = [](int x) { return x; }(x);", "x"),
+            ("y", "int y = [v = x] { return v; }();", "x"),
+            ("y", "int y = [x = x] { return x; }();", "x"),
+            ("y", "int y = [=] { return x; }();", "x"),
+            ("y", "int y = [&] { return x; }();", "x"),
+            ("y", "int y = [&] { return [v = x] { return v; }(); }();", "x"),
+            ("y", "int y = [] { return sizeof(x); }();", "x"),
+            ("y", "int y = []() -> decltype(x) { return 1; }();", "x"),
+            ("y", "int y = [](decltype(&x) p) { return 1; }(nullptr);", "x"),
+            ("y", "int y = [&] { { int x = 4; } return x; }();", "x"),
+            ("y", "int y = [&] { auto a = x; int x = 4; return a; }();", "x"),
+            ("y", "int y = [&] { int A = 3; A * x; return 1; }();", "x"),
+            ("y", "int y = [&] { not x; return 1; }();", "x"),
+            ("y", "constexpr int scaled() const { return x * 2; } int y = scaled();", "scaled"),
+        ):
+            with self.subTest(declaration=declaration):
+                self.module(
+                    "Example",
+                    f"struct Param {{ int x = 1; {declaration} }};\n"
+                    "class Example { public: explicit Example(Param param = {}) {} };",
+                )
+                self.assertUnchangedOnError(
+                    f"Param::{field}: cannot expand its default member initializer because "
+                    f"'{reference}' refers to the object being initialized. Supply an explicit field "
+                    "value or replace the Param mapping with a C++ expression such as Param{}.",
+                    self.add,
+                    "Example",
+                    "example",
+                )
+
+    def test_add_preserves_defaults_without_object_references(self):
+        self.module(
+            "Example",
+            "#include <array>\n"
+            "namespace values { struct Item { int x; }; inline constexpr int x = 3;\n"
+            "inline constexpr Item item{4}; inline constexpr auto ptr = &item; }\n"
+            "struct Param {\n"
+            "  int x = 1; int y = x; static constexpr int k = 2;\n"
+            "  [[nodiscard]] static constexpr int scaled() { return 2; }\n"
+            "  int n = k + values::x + values::item.x + values::ptr->x + scaled();\n"
+            '  const char* label = "x this";\n'
+            "  int a[2] = {[] { int x = 4; return x; }(), [](int x) { return x; }(5)};\n"
+            "  int b = [](int x) { return x; }(4) + [](int x) { return x; }(5);\n"
+            "  std::array<int, 2> c = {{[]{ int x = 4; return x; }(), 5}};\n"
+            "  std::array<int, 1> d = std::array<int, 1>{[]{ int x = 4; return x; }()};\n"
+            "  int e = ![]{ int x = 0; return x; }();\n"
+            "  int f = true ? []{ int x = 4; return x; }() : 0;\n"
+            "  int g = []{ int x = 4; return [x] { return x; }(); }();\n"
+            "  int h = [x = 4] { return x; }();\n"
+            "  int i = [](int x) -> decltype(x) { return x; }(4);\n"
+            '  int j = []{ const char* s = "中文"; int x = 4; return s[0] ? x : 0; }();\n'
+            "};\n"
+            "class Example { public: explicit Example(Param param = {.y = 9}) {} };",
+        )
+        self.add("Example", "example")
+        self.assertEqual(
+            self.instances()[-1]["args"][0]["param"],
+            {
+                "x": "1",
+                "y": "9",
+                "n": "Param::k + values::x + values::item.x + values::ptr->x + Param::scaled()",
+                "label": '"x this"',
+                "a": "{[] { int x = 4; return x; }(), [](int x) { return x; }(5)}",
+                "b": "[](int x) { return x; }(4) + [](int x) { return x; }(5)",
+                "c": "{{[]{ int x = 4; return x; }(), 5}}",
+                "d": "std::array<int, 1>{[]{ int x = 4; return x; }()}",
+                "e": "![]{ int x = 0; return x; }()",
+                "f": "true ? []{ int x = 4; return x; }() : 0",
+                "g": "[]{ int x = 4; return [x] { return x; }(); }()",
+                "h": "[x = 4] { return x; }()",
+                "i": "[](int x) -> decltype(x) { return x; }(4)",
+                "j": '[]{ const char* s = "中文"; int x = 4; return s[0] ? x : 0; }()',
+            },
+        )
+
+    def test_add_reports_the_mapping_for_an_untyped_nested_default(self):
+        self.module(
+            "Example",
+            "struct Inner { int x = 1; int y = x; };\n"
+            "struct Outer { Inner inner = {}; };\n"
+            "class Example { public: explicit Example(Outer param = {}) {} };",
+        )
+        self.assertUnchangedOnError(
+            "Inner::y: cannot expand its default member initializer because "
+            "'x' refers to the object being initialized. Supply an explicit field "
+            "value or replace the Inner mapping with a C++ expression such as Inner{}.",
+            self.add,
+            "Example",
+            "example",
+        )
+
+    def test_add_rejects_qualifying_an_uncertain_lambda_name(self):
+        for header, cpp_type, declaration, name in (
+            (
+                "namespace motor { inline constexpr int k = 2; struct Param",
+                "motor::Param",
+                "int n = [] { if (int k = 1) { return k; } return k; }();",
+                "k",
+            ),
+            (
+                "namespace motor { template <int Gain> struct Param",
+                "motor::Param<2>",
+                "int n = [] { return Gain; }();",
+                "Gain",
+            ),
+        ):
+            with self.subTest(declaration=declaration):
+                self.module(
+                    "Example",
+                    f"{header} {{ {declaration} }}; }}\n"
+                    f"class Example {{ public: explicit Example({cpp_type} param = {{}}) {{}} }};",
+                )
+                self.assertUnchangedOnError(
+                    f"{cpp_type}::n: cannot safely qualify '{name}' in the default member "
+                    "initializer. Supply an explicit field value or replace the "
+                    f"{cpp_type} mapping with a C++ expression such as {cpp_type}{{}}.",
+                    self.add,
+                    "Example",
+                    "example",
+                )
+
+    def test_typed_empty_nested_default_stays_cpp_in_add_sync_format_and_describe(self):
+        self.module(
+            "Example",
+            "struct Inner { int x = 1; int y = x; };\n"
+            "struct Outer { Inner inner = Inner{}; int other = 3; };\n"
+            "class Example { public: explicit Example(Outer param = {}) {} };",
+        )
+        self.config("modules: []\n")
+        self.add("Example", "example")
+        args = [{"param": {"inner": "Inner{}", "other": "3"}}]
+        self.assertEqual(self.instances()[0]["args"], args)
+        types = describe(self.project)["types"]
+        self.assertEqual(types["Outer"]["fields"][0]["default"], "Inner{}")
+        self.assertEqual(types["Inner"]["fields"][1]["default"], "x")
+
+        self.config(
+            "modules:\n  - module: team/Example\n    id: example\n"
+            "    args:\n      - param: {other: 3}\n"
+        )
+        modules, index = self.modules_and_index()
+        self.assertTrue(config_edit.sync_config(self.path, modules, index))
+        self.assertEqual(self.instances()[0]["args"], args)
+        self.assertEqual(config_edit.sync_config(self.path, modules, index), "")
+        self.assertEqual(config_edit.format_files([self.path], check=True), [])
+        self.assertIn(".inner = Inner{}", self.generate())
+
+    def test_prefixed_friend_function_default_uses_namespace_function(self):
+        self.module(
+            "Example",
+            "namespace motor { constexpr int helper(int);\n"
+            "struct Param { int x = 1; constexpr friend int helper(int v) { return v * 2; }\n"
+            "  int y = helper(3); }; }\n"
+            "class Example { public: explicit Example(motor::Param param = {}) {} };",
+        )
+        self.add("Example", "example")
+        self.assertEqual(
+            self.instances()[-1]["args"], [{"param": {"x": "1", "y": "motor::helper(3)"}}]
+        )
 
     def test_unfilled_dependencies_follow_the_rules_of_gen(self):
         # 以前参数类型取自最后一个有同名参数的构造函数，列出的候选与 gen 的不同。类内别名展开
@@ -849,6 +1016,29 @@ class SyncConfig(EditTestCase):
             {"id": "1", "items": "{}", "gains": "{10, 20, 30}"},
         )
         self.assertEqual(config_edit.sync_config(self.path, modules, index), "")
+
+    def test_sync_reports_object_reference_only_when_filling_a_field(self):
+        self.module(
+            "Example",
+            "struct Param { int x = 1; int a[2] = {[v = x] { return v; }(), 2}; };\n"
+            "class Example { public: explicit Example(Param param = {}) {} };",
+        )
+        prefix = "modules:\n  - module: team/Example\n    id: example\n    args:\n      - param: "
+        self.config(prefix + "{x: 7}\n")
+        modules, index = self.modules_and_index()
+        self.assertUnchangedOnError(
+            "Param::a: cannot expand its default member initializer because "
+            "'x' refers to the object being initialized. Supply an explicit field "
+            "value or replace the Param mapping with a C++ expression such as Param{}.",
+            config_edit.sync_config,
+            self.path,
+            modules,
+            index,
+        )
+        for value in ("{x: 7, a: [8, 9]}", "Param{}"):
+            with self.subTest(value=value):
+                self.config(prefix + value + "\n")
+                self.assertEqual(config_edit.sync_config(self.path, modules, index), "")
 
 
 class ModulesYaml(TempDirTestCase):

@@ -58,8 +58,8 @@ from xrobot.constructor_model import (
 )
 from xrobot.module_parser import module_interface, select_module
 from xrobot.project import atomic_write
-from xrobot.source_syntax import code_tokens
-from xrobot.type_index import ClassEntry, TypeIndex
+from xrobot.source_syntax import LambdaBindings, Token, code_tokens, lambda_bindings
+from xrobot.type_index import ClassEntry, TypeIndex, UncertainName
 
 # 顶层列表项的 "- " 在 ruamel 写出时所在的列（indent 的 offset）。
 # The column of a top-level list item's "- " as ruamel writes it (the indent offset).
@@ -726,29 +726,84 @@ def _rename_values(node, old: str, new: str) -> bool:
 # -- 填入默认值 / seeding (instance add, sync, Module compile probe) ----------------
 
 
+def _object_reference(
+    tokens: list[Token], members: set[str], bindings: LambdaBindings
+) -> str | None:
+    """找出默认值中的 this 或未被局部声明遮蔽的非静态成员名。
+    Find this or a non-static member name that is not shadowed by a local declaration.
+    """
+    if any(token.kind == "identifier" and token.text == "this" for token in tokens):
+        return "this"
+    return next(
+        (
+            token.text
+            for i, token in enumerate(tokens)
+            if token.kind == "identifier"
+            and token.text in members
+            and bindings.get(token.start) != "local"
+            and (not i or tokens[i - 1].text not in ("::", ".", "->", "template"))
+            and (i + 1 == len(tokens) or tokens[i + 1].text != "::")
+        ),
+        None,
+    )
+
+
 def _field_default(entry: ClassEntry, name: str, index: TypeIndex, spelled: str) -> str | None:
     """字段的默认成员初始化，名字已限定；没有时为 None。
     A field's default member initializer with names qualified; None when it has none.
     """
-    text = entry.layout().field_defaults.get(name)
-    return index.qualify_in(text, entry, spelled) if text is not None else None
+    layout = entry.layout()
+    text = layout.field_defaults.get(name)
+    if text is None:
+        return None
+    tokens = code_tokens(text)
+    bindings = lambda_bindings(text, tokens) if any(token.text == "[" for token in tokens) else {}
+    members = {field for field, _, _ in layout.fields} | layout.methods
+    reference = _object_reference(tokens, members, bindings)
+    if reference:
+        raise ConfigError(
+            tr(
+                f"{spelled}::{name}: cannot expand its default member initializer because "
+                f"'{reference}' refers to the object being initialized. Supply an explicit field "
+                f"value or replace the {spelled} mapping with a C++ expression such as {spelled}{{}}.",
+                f"{spelled}::{name}：默认成员初始化器中的 '{reference}' 引用了正在初始化的对象，"
+                f"无法自动展开。请为字段显式赋值，或用 C++ 表达式（如 {spelled}{{}}）替换 {spelled} 的映射。",
+            )
+        )
+    try:
+        return index.qualify_in(text, entry, spelled, bindings=bindings)
+    except UncertainName as error:
+        raise ConfigError(
+            tr(
+                f"{spelled}::{name}: cannot safely qualify '{error}' in the default member "
+                "initializer. Supply an explicit field value or replace the "
+                f"{spelled} mapping with a C++ expression such as {spelled}{{}}.",
+                f"{spelled}::{name}：无法安全地限定默认成员初始化器中的 '{error}'。"
+                f"请为字段显式赋值，或用 C++ 表达式（如 {spelled}{{}}）替换 {spelled} 的映射。",
+            )
+        ) from None
 
 
-def seed_value(default, target: str | None, index: TypeIndex | None, scope: tuple = ()):
+def seed_value(
+    default, target: str | None, index: TypeIndex | None, scope: tuple = (), *, field: bool = False
+):
     """由源码中的默认值得到配置值。
     The configuration value for a default taken from the source.
 
     默认值是 {} 或指定初始化器、类型是索引中的聚合体时，写成完整映射：按顺序列出全部字段，
     每个字段取给出的值或默认成员初始化，都没有时为 {}。类型不在索引中时，按位置的初始化器
-    写成 C++ 代码，其他默认值（工厂函数、常量、转换）原样保留。
+    写成 C++ 代码。嵌套字段的带类型空初始化器及其他默认值（工厂函数、常量、转换）原样保留。
     For a {} or designated default of an aggregate in the index, the value is a complete
     mapping: every field in order, each with the given value or its default member
     initializer, else {}. For a type outside the index, a positional initializer is written
-    as C++ code; any other default (factory calls, constants, casts) is kept as written.
+    as C++ code. A nested field's typed empty initializer and any other default (factory
+    calls, constants, casts) is kept as written.
     """
     if default is None:
         return None
     tree = initializer_tree(default, target) if isinstance(default, str) else default
+    if field and tree == [] and isinstance(default, str) and code_tokens(default)[0].text != "{":
+        return default
     entry = index.resolve(target, scope) if index is not None and target else None
     if (
         entry is not None
@@ -762,12 +817,9 @@ def seed_value(default, target: str | None, index: TypeIndex | None, scope: tupl
         for name, cpp_type, _ in entry.fields():
             field_type = index.qualify_in(cpp_type, entry, spelled)
             value = given[name] if name in given else _field_default(entry, name, index, spelled)
-            if isinstance(value, (dict, list)) or value is None or isinstance(value, str):
-                child = seed_value(
-                    value if value is not None else "{}", field_type, index, entry.path
-                )
-            else:
-                child = value
+            child = seed_value(
+                value if value is not None else "{}", field_type, index, entry.path, field=True
+            )
             result[name] = child if child is not None else "{}"
         return result
     if isinstance(tree, dict):
@@ -1177,7 +1229,13 @@ def _sync_mapping(
             value.insert(
                 position,
                 name,
-                seed_value(default if default is not None else "{}", field_type, index, entry.path)
+                seed_value(
+                    default if default is not None else "{}",
+                    field_type,
+                    index,
+                    entry.path,
+                    field=True,
+                )
                 or "{}",
             )
             changed = True

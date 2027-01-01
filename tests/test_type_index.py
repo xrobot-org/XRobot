@@ -196,6 +196,95 @@ class Fields(TypeIndexTestCase):
             },
         )
 
+    def test_member_pointer_scopes_leave_the_base_type_for_later_declarators(self):
+        entry = self.index(
+            "struct Foo {};\n"
+            "template <int N> struct Flag {};\n"
+            "template <typename T> struct Box {};\n"
+            "namespace ns {\n"
+            "  struct Item {};\n"
+            "  template <typename T> struct Outer { struct Inner {}; };\n"
+            "}\n"
+            "template <int N> struct Mixed {\n"
+            "  int ::Foo::*global, plain;\n"
+            "  int Flag<(N < 2)>::*less, less_plain;\n"
+            "  int Flag<(N > 0)>::*greater, greater_plain;\n"
+            "  const unsigned long :: Foo :: * const spaced = nullptr, spaced_plain = 0;\n"
+            "  const ns::Item ns :: Outer<Box<int>> :: Inner::*qualified, qualified_plain;\n"
+            "};\n"
+        ).resolve("Mixed<2>")
+        self.assertEqual(
+            entry.fields(),
+            [
+                ("global", "int ::Foo::*", "public"),
+                ("plain", "int", "public"),
+                ("less", "int Flag<(N < 2)>::*", "public"),
+                ("less_plain", "int", "public"),
+                ("greater", "int Flag<(N > 0)>::*", "public"),
+                ("greater_plain", "int", "public"),
+                ("spaced", "const unsigned long :: Foo :: * const", "public"),
+                ("spaced_plain", "const unsigned long", "public"),
+                (
+                    "qualified",
+                    "const ns::Item ns :: Outer<Box<int>> :: Inner::*",
+                    "public",
+                ),
+                ("qualified_plain", "const ns::Item", "public"),
+            ],
+        )
+
+    def test_member_pointer_scopes_preserve_global_base_names(self):
+        entry = self.index(
+            "struct Foo {};\n"
+            "using U = int;\n"
+            "namespace ns { using U = int; struct Foo {}; }\n"
+            "struct Mixed {\n"
+            "  ::U Foo::*p, plain;\n"
+            "  const ::U Foo::*q, cplain;\n"
+            "  ::U const ::Foo::*r, cp;\n"
+            "  ::ns::U ns::Foo::*s, sp;\n"
+            "};\n"
+        ).resolve("Mixed")
+        self.assertEqual(
+            entry.fields(),
+            [
+                ("p", "::U Foo::*", "public"),
+                ("plain", "::U", "public"),
+                ("q", "const ::U Foo::*", "public"),
+                ("cplain", "const ::U", "public"),
+                ("r", "::U const ::Foo::*", "public"),
+                ("cp", "::U const", "public"),
+                ("s", "::ns::U ns::Foo::*", "public"),
+                ("sp", "::ns::U", "public"),
+            ],
+        )
+
+    def test_member_pointer_preserves_global_alias_with_global_pointer_scope(self):
+        # GCC 接受此写法。GCC accepts this spelling.
+        entry = self.index(
+            "struct Foo {}; using U = int; struct Mixed { ::U ::Foo::*p, plain; };"
+        ).resolve("Mixed")
+        self.assertEqual(
+            entry.fields(), [("p", "::U ::Foo::*", "public"), ("plain", "::U", "public")]
+        )
+
+    def test_prefixed_friend_function_is_not_a_member(self):
+        index = self.index(
+            "namespace motor { constexpr int helper(int); "
+            "struct Param { int x = 1; constexpr friend int helper(int v) { return v * 2; } "
+            "int y = helper(3); int member() const { return x; } }; }"
+        )
+        entry = index.resolve("motor::Param")
+        self.assertTrue(entry.is_aggregate())
+        self.assertEqual(entry.layout().methods, {"member"})
+        self.assertEqual(index.qualify_in("helper(3)", entry, "motor::Param"), "motor::helper(3)")
+
+    def test_attribute_keyword_without_arguments_does_not_stop_layout_scanning(self):
+        entry = self.index(
+            "struct Fields { int first; __attribute__; alignas; __attribute__ int last; };"
+        ).resolve("Fields")
+        self.assertEqual(entry.fields()[-1][0], "last")
+
     def test_default_member_initializer_texts(self):
         defaults = self.index(FIELDS).resolve("ns::Fields").layout().field_defaults
         self.assertEqual(
