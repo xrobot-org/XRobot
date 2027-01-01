@@ -30,7 +30,6 @@ from collections.abc import Sequence
 from pathlib import Path
 
 GATES = ("automatic", "backends", "packages", "modules", "docs", "bsp")
-DOWNSTREAM_GATES = ("modules", "bsp")
 REPOSITORIES = ("libxr", "xrobot", "codegen")
 PACKAGES = ("xrobot", "codegen")
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?")
@@ -182,17 +181,8 @@ def check(repositories: dict[str, Path], record: dict) -> list[str]:
         elif version != pinned:
             failures.append(f"{name} pins xr-syntax=={version}, the record says {pinned}")
     for gate in GATES:
-        status = (record.get("checks") or {}).get(gate)
-        if status == "pass":
-            continue
-        if (
-            gate in DOWNSTREAM_GATES
-            and isinstance(status, str)
-            and status.startswith("deferred:")
-            and status[len("deferred:") :].strip()
-        ):
-            continue
-        failures.append("Candidate acceptance is missing: " + gate)
+        if (record.get("checks") or {}).get(gate) != "pass":
+            failures.append("Candidate acceptance is missing: " + gate)
     return failures
 
 

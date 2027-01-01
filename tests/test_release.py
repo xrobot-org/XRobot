@@ -191,23 +191,6 @@ class ReleaseRecord(TempDirTestCase):
             ["Candidate acceptance is missing: docs", "Candidate acceptance is missing: bsp"],
         )
 
-    def test_downstream_gates_may_record_explicit_deferral(self):
-        self.record["checks"]["modules"] = "deferred: migrate downstream Modules after core release"
-        self.record["checks"]["bsp"] = "deferred: migrate BSPs after Module CI completes"
-        self.assertEqual(release.check(self.repos, self.record), [])
-        for bad in ("deferred", "deferred:", "deferred:   "):
-            self.record["checks"]["bsp"] = bad
-            self.assertEqual(
-                release.check(self.repos, self.record),
-                ["Candidate acceptance is missing: bsp"],
-            )
-        self.record["checks"]["bsp"] = "deferred: migrate BSPs after Module CI completes"
-        self.record["checks"]["packages"] = "deferred: core gates cannot be deferred"
-        self.assertEqual(
-            release.check(self.repos, self.record),
-            ["Candidate acceptance is missing: packages"],
-        )
-
     def test_command_line(self):
         record = self.write(self.tmp / "record.json", json.dumps(self.record))
         argv = [
