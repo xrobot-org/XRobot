@@ -21,12 +21,14 @@ import os
 import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Literal
 
 from xr_syntax.cpp import CppClassView
 from xr_syntax.i18n import tr
 
 from xrobot.project import path_order
 from xrobot.source_syntax import (
+    LambdaBindings,
     Token,
     close_token,
     code_tokens,
@@ -62,6 +64,22 @@ _SPECIFIERS = {
     "const",
     "explicit",
     "virtual",
+}
+_BUILTIN_TYPE_NAMES = {
+    "bool",
+    "char",
+    "char8_t",
+    "char16_t",
+    "char32_t",
+    "double",
+    "float",
+    "int",
+    "long",
+    "short",
+    "signed",
+    "unsigned",
+    "void",
+    "wchar_t",
 }
 _ATTRIBUTES = r"(?:\[\[[^\]]*\]\]\s*|alignas\s*\([^)]*\)\s*)*"
 _QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
@@ -121,21 +139,40 @@ def _split_last(spelled: str) -> tuple[str, list[str] | None]:
     return outer, args
 
 
-def _replace_identifiers(text: str, replacements: dict[str, str]) -> str:
-    """替换 text 中未加限定的标识符。
-    Replace the unqualified identifiers of text.
+class UncertainName(ValueError):
+    """需要改写但绑定无法确认的标识符。
+    An identifier whose binding must be known before rewriting.
     """
+
+
+def _replace_identifiers(
+    text: str, replacements: dict[str, str], bindings: LambdaBindings
+) -> tuple[str, LambdaBindings]:
+    """替换未加限定的标识符，返回新文本和随替换移动的名字绑定位置。
+    Replace unqualified identifiers and return the new text and shifted name binding positions.
+    """
+    if not replacements:
+        return text, bindings
     items = code_tokens(text)
     edits = []
+    shifted: dict[int, Literal["local", "uncertain"]] = {}
+    offset = 0
     for i, token in enumerate(items):
-        if token.kind != "identifier" or token.text not in replacements:
+        binding = bindings.get(token.start)
+        if binding is not None:
+            shifted[token.start + offset] = binding
+        if binding == "local" or token.kind != "identifier" or token.text not in replacements:
             continue
-        if i and items[i - 1].text in ("::", ".", "->"):
+        if i and items[i - 1].text in ("::", ".", "->", "template"):
             continue
-        edits.append((token.start, token.end, replacements[token.text]))
+        if binding == "uncertain":
+            raise UncertainName(token.text)
+        replacement = replacements[token.text]
+        edits.append((token.start, token.end, replacement))
+        offset += len(replacement) - (token.end - token.start)
     for start, end, value in reversed(edits):
         text = text[:start] + value + text[end:]
-    return text
+    return text, shifted
 
 
 def _directive_words(node) -> list[str]:
@@ -342,6 +379,7 @@ class _Layout:
         # (name, type spelling, access), and the text of default member initializers.
         self.fields: list[tuple[str, str, str]] = []
         self.field_defaults: dict[str, str] = {}
+        self.methods: set[str] = set()
         self.conditional_fields: list[str] = []
         self.has_union = False
         self.has_virtual = False
@@ -490,7 +528,11 @@ def _declared_name(member: Sequence[Token]) -> str | None:
         if token.text == "[":  # [[属性]] / [[attribute]]
             k = close_token(member, k) + 1
             continue
-        if token.text in ("alignas", "__attribute__") and k + 1 < len(member):
+        if (
+            token.text in ("alignas", "__attribute__", "decltype")
+            and k + 1 < len(member)
+            and member[k + 1].text == "("
+        ):
             k = close_token(member, k + 1) + 1
             continue
         if token.text == "operator":
@@ -571,29 +613,38 @@ def _classify(
         elif declarators and first == "enum":
             _record_fields(header, declarators, name or "int", access, layout)
         return
-    if "virtual" in texts:
-        layout.has_virtual = True
     # 前导说明符决定是否为静态成员；函数在初始化之前有顶层的 '('。
     # Leading specifiers decide static members; functions have a top-level '(' before
     # any initializer.
     leading = set()
-    for t in texts:
-        if t in _SPECIFIERS:
-            leading.add(t)
-        elif t in ("[", "alignas", "__attribute__"):
-            continue
+    k = 0
+    while k < len(member):
+        token = texts[k]
+        if token in _SPECIFIERS:
+            leading.add(token)
+        elif token == "[" and k + 1 < len(member) and texts[k + 1] == "[":
+            k = close_token(member, k)
+        elif token in ("alignas", "__attribute__") and k + 1 < len(member) and texts[k + 1] == "(":
+            k = close_token(member, k + 1)
         else:
             break
+        k += 1
+    if k < len(member) and texts[k] == "friend":
+        return
+    if "virtual" in texts:
+        layout.has_virtual = True
     function = _is_function(member)
-    if "static" in leading or (namespace_scope and function):
+    if "static" in leading or function:
         name = _declared_name(member)
         if name is not None:
-            layout.names[name] = access
-    if "static" in leading or function:
+            if "static" in leading or namespace_scope:
+                layout.names[name] = access
+            else:
+                layout.methods.add(name)
         # 只有名字就是 OnMonitor 的成员函数声明或定义才算；其他成员函数的函数体里调用它不算。
         # Only a member function whose name is OnMonitor counts; a call to it inside the body
         # of another member function does not.
-        if access == "public" and function and _declared_name(member) == "OnMonitor":
+        if access == "public" and function and name == "OnMonitor":
             layout.monitor = "conditional" if header.conditional_depth(member[0]) else "public"
             layout.monitor_returns.append(_return_spelling(header, member))
         return
@@ -661,7 +712,7 @@ def _is_function(member: Sequence[Token]) -> bool:
         text = member[k].text
         if text in ("=", "{", ":"):
             return False
-        if text == "[" and k + 1 < len(member) and member[k + 1].text == "[":
+        if text == "[":
             k = close_token(member, k) + 1
             continue
         if (
@@ -678,6 +729,89 @@ def _is_function(member: Sequence[Token]) -> bool:
             return True
         k += 1
     return False
+
+
+def _strip_field_attrs(tokens: Sequence[Token]) -> list[Token]:
+    """去掉字段类型写法中的 alignas、__attribute__、[[属性]] 和 mutable。
+    Drop alignas, __attribute__, [[attributes]] and mutable from a field type's tokens.
+    """
+    kept: list[Token] = []
+    n = 0
+    while n < len(tokens):
+        token = tokens[n]
+        if (
+            token.text in ("alignas", "__attribute__")
+            and n + 1 < len(tokens)
+            and tokens[n + 1].text == "("
+        ):
+            n = close_token(tokens, n + 1) + 1
+            continue
+        if token.text == "[" and n + 1 < len(tokens) and tokens[n + 1].text == "[":
+            n = close_token(tokens, n) + 1
+            continue
+        if token.text == "mutable":
+            n += 1
+            continue
+        kept.append(token)
+        n += 1
+    return kept
+
+
+def _pointer_start(tokens: Sequence[Token]) -> int:
+    """字段类型记号中第一个顶层指针或引用修饰符（*、&、&&，含 A::*）的下标；没有时为 len(tokens)。
+    The index of the first top-level pointer or reference modifier (*, &, &&, including A::*)
+    in a field type's tokens, or len(tokens) when there is none.
+    """
+    groups: dict[int, int] = {}
+    n = 0
+    while n < len(tokens):
+        text = tokens[n].text
+        if text == "(" or (text == "<" and n and tokens[n - 1].kind == "identifier"):
+            end = close_token(tokens, n)
+            if n and tokens[n - 1].kind == "identifier":
+                groups[end] = n - 1
+            n = end + 1
+            continue
+        if text in ("*", "&", "&&"):
+            if not n or tokens[n - 1].text != "::":
+                return n
+            # 回溯 Foo::，沿用正向扫描的配对，避免把模板实参里的比较符当成尖括号。
+            # Walk back over Foo:: using the forward matches, so comparisons in template
+            # arguments do not count as angle brackets.
+            base = next(i for i, token in enumerate(tokens) if token.text not in _SPECIFIERS)
+            if tokens[base].text == "::":
+                base += 1
+            start = n
+            while start and tokens[start - 1].text == "::":
+                scope = groups.get(start - 2, start - 2)
+                if (
+                    scope <= base
+                    or tokens[scope].kind != "identifier"
+                    or tokens[scope].text in _SPECIFIERS
+                    or tokens[scope].text in _BUILTIN_TYPE_NAMES
+                ):
+                    # 全局限定符 :: 归入指针写法，前面的基本类型仍归入声明说明符。
+                    # A leading :: belongs to the pointer, leaving the base type intact.
+                    return start - 1
+                start = scope
+                if tokens[start - 1].text == "template":
+                    start -= 1
+            return start
+        n += 1
+    return len(tokens)
+
+
+def _join_field_type(base_type: str, pointer_text: str, array_suffix: str) -> str:
+    """把声明说明符、单个声明器的指针/引用修饰符和数组维度拼成字段类型写法。
+    Combine the declaration specifiers, one declarator's pointer/reference modifiers and its
+    array dimensions into a field type spelling.
+    """
+    result = base_type
+    if pointer_text:
+        if result and pointer_text[0] not in ("*", "&"):
+            result += " "
+        result += pointer_text
+    return result + array_suffix
 
 
 def _record_fields(
@@ -723,10 +857,8 @@ def _record_fields(
         m = 0
         while m < len(part):
             token = part[m]
-            if m and token.text in ("{", "=", "[", ":"):
-                break
             if (
-                token.text in ("alignas", "__attribute__")
+                token.text in ("alignas", "__attribute__", "decltype")
                 and m + 1 < len(part)
                 and part[m + 1].text == "("
             ):
@@ -735,6 +867,8 @@ def _record_fields(
             if token.text == "[" and m + 1 < len(part) and part[m + 1].text == "[":
                 m = close_token(part, m) + 1
                 continue
+            if m and token.text in ("{", "=", "[", ":"):
+                break
             if token.text == "<":
                 m = close_token(part, m) + 1
                 continue
@@ -743,35 +877,44 @@ def _record_fields(
             m += 1
         if name_index is None:
             continue
+        prefix_tokens = _strip_field_attrs(part[:name_index])
         if base_type is None:
-            type_tokens = list(part[:name_index])
-            spelled = []
-            n = 0
-            while n < len(type_tokens):
-                token = type_tokens[n]
-                if (
-                    token.text in ("alignas", "__attribute__")
-                    and n + 1 < len(type_tokens)
-                    and type_tokens[n + 1].text == "("
-                ):
-                    n = close_token(type_tokens, n + 1) + 1
-                    continue
-                if (
-                    token.text == "["
-                    and n + 1 < len(type_tokens)
-                    and type_tokens[n + 1].text == "["
-                ):
-                    n = close_token(type_tokens, n) + 1
-                    continue
-                if token.text == "mutable":
-                    n += 1
-                    continue
-                spelled.append(token)
-                n += 1
-            base_type = header.text[spelled[0].start : spelled[-1].end].strip() if spelled else ""
-        name = part[name_index].text
-        layout.fields.append((name, base_type, access))
+            split = _pointer_start(prefix_tokens)
+            spec_tokens = prefix_tokens[:split]
+            pointer_tokens = prefix_tokens[split:]
+            base_type = (
+                header.text[spec_tokens[0].start : spec_tokens[-1].end].strip()
+                if spec_tokens
+                else ""
+            )
+        else:
+            pointer_tokens = prefix_tokens
+        pointer_text = (
+            header.text[pointer_tokens[0].start : pointer_tokens[-1].end].strip()
+            if pointer_tokens
+            else ""
+        )
         rest = part[name_index + 1 :]
+        array_parts: list[str] = []
+        r = 0
+        while r < len(rest):
+            token = rest[r]
+            if token.text == "[" and r + 1 < len(rest) and rest[r + 1].text == "[":
+                r = close_token(rest, r) + 1
+                continue
+            if token.text == "__attribute__" and r + 1 < len(rest) and rest[r + 1].text == "(":
+                r = close_token(rest, r + 1) + 1
+                continue
+            if token.text == "[":
+                close = close_token(rest, r)
+                array_parts.append(header.text[rest[r].start : rest[close].end])
+                r = close + 1
+                continue
+            break
+        rest = rest[r:]
+        name = part[name_index].text
+        field_type = _join_field_type(base_type, pointer_text, "".join(array_parts))
+        layout.fields.append((name, field_type, access))
         # 位域宽度，然后是可选的初始化器。
         # A bit-field width, then an optional initializer.
         if rest and rest[0].text == ":":
@@ -1230,7 +1373,14 @@ class TypeIndex:
                 return found, certain
         return None, True
 
-    def qualify_in(self, spelling: str, entry: ClassEntry, entry_spelled: str) -> str:
+    def qualify_in(
+        self,
+        spelling: str,
+        entry: ClassEntry,
+        entry_spelled: str,
+        *,
+        bindings: LambdaBindings | None = None,
+    ) -> str:
         """给 spelling 中在 entry 所在类/命名空间链上声明的名字加上限定。
         Qualify the names in spelling that are declared in entry's class/namespace chain.
 
@@ -1240,6 +1390,9 @@ class TypeIndex:
                 How generated code names entry; it may carry template arguments (e.g.
                 Outer<T>::Param), which replace the template parameters of the enclosing
                 class templates.
+            bindings: 原文中 lambda 名字的位置。局部名保留，无法确认的名字不能改写。
+                Offsets of lambda names in the original text. Local names stay as written.
+                A name with uncertain binding cannot be rewritten.
         """
         # 每项为 (声明的名字, 写出的前缀)，由内向外。
         # Each item is (declared names, spelled prefix), innermost first.
@@ -1258,16 +1411,19 @@ class TypeIndex:
                 scopes.append((self._namespace_names.get(path, set()), "::".join(path)))
             path = path[:-1]
             spelled = outer or "::".join(path)
-        spelling = _replace_identifiers(spelling, replacements)
+        spelling, bindings = _replace_identifiers(spelling, replacements, bindings or {})
         items = code_tokens(spelling)
         edits = []
         for i, token in enumerate(items):
-            if token.kind != "identifier":
+            binding = bindings.get(token.start)
+            if token.kind != "identifier" or binding == "local":
                 continue
-            if i and items[i - 1].text in ("::", ".", "->"):
+            if i and items[i - 1].text in ("::", ".", "->", "template"):
                 continue
             for names, prefix in scopes:
                 if token.text in names and prefix:
+                    if binding == "uncertain":
+                        raise UncertainName(token.text)
                     edits.append((token.start, token.end, prefix + "::" + token.text))
                     break
         for start, end, text in reversed(edits):

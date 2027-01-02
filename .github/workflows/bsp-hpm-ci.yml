@@ -1,0 +1,86 @@
+# Shared HPM BSP CI: delegates to .github/workflows/bsp-ci.yml with HPMicro defaults.
+# The calling job must grant `permissions: contents: write` so releases can publish artifacts.
+# Recommended caller workflow:
+#   on:
+#     push: {branches: [master, dev], tags: ['v*']}
+#     pull_request: {branches: [master, dev]}
+#     release: {types: [published]}
+#     schedule: [{cron: '17 3 * * 1'}]
+#     workflow_dispatch:
+#   jobs:
+#     build:
+#       permissions: {contents: write}
+#       uses: xrobot-org/XRobot/.github/workflows/bsp-hpm-ci.yml@v1
+#       with:
+#         project: hpm5301evklite
+name: XRobot HPM BSP CI
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Board or BSP project name used as the prefix of release files and release notes
+        type: string
+        required: true
+      elf-name:
+        description: Base name of the built ELF produced by HPM SDK
+        type: string
+        default: demo
+      configs:
+        description: Robot configurations to build, one per line; default is User/xrobot.yaml
+        type: string
+        default: default
+      config-dir:
+        description: Folder of the robot configurations, relative to the BSP root
+        type: string
+        default: User/RobotConfig
+      presets:
+        description: CMake presets to configure and build, one per line
+        type: string
+        default: |
+          release-flash-xip
+          debug-flash-xip
+          debug-ram
+      release-configs:
+        description: Configurations published on a release, one per line; empty publishes every configuration but default, or default when it is the only one
+        type: string
+        default: ''
+      release-presets:
+        description: CMake presets published on a release, one per line
+        type: string
+        default: release-flash-xip
+      image:
+        description: Build container image
+        type: string
+        default: ghcr.io/xrobot-org/docker-image-hpm:main
+      canary-preset:
+        description: CMake preset for the scheduled LibXR-master canary; empty uses the first preset
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  bsp:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/bsp-ci.yml
+    with:
+      project: ${{ inputs.project }}
+      elf-name: ${{ inputs.elf-name }}
+      image: ${{ inputs.image }}
+      configs: ${{ inputs.configs }}
+      config-dir: ${{ inputs.config-dir }}
+      toolchain: ''
+      build-type: ''
+      presets: ${{ inputs.presets }}
+      release-configs: ${{ inputs.release-configs }}
+      release-presets: ${{ inputs.release-presets }}
+      generated-files: |
+        User/app_main.cpp
+        User/app_main.h
+        User/libxr_config.yaml
+      firmware-extensions: elf bin
+      size-tool: riscv32-unknown-elf-size
+      canary-preset: ${{ inputs.canary-preset }}

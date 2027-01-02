@@ -58,8 +58,8 @@ from xrobot.constructor_model import (
 )
 from xrobot.module_parser import module_interface, select_module
 from xrobot.project import atomic_write
-from xrobot.source_syntax import code_tokens
-from xrobot.type_index import ClassEntry, TypeIndex
+from xrobot.source_syntax import LambdaBindings, Token, code_tokens, lambda_bindings
+from xrobot.type_index import ClassEntry, TypeIndex, UncertainName
 
 # 顶层列表项的 "- " 在 ruamel 写出时所在的列（indent 的 offset）。
 # The column of a top-level list item's "- " as ruamel writes it (the indent offset).
@@ -726,29 +726,84 @@ def _rename_values(node, old: str, new: str) -> bool:
 # -- 填入默认值 / seeding (instance add, sync, Module compile probe) ----------------
 
 
+def _object_reference(
+    tokens: list[Token], members: set[str], bindings: LambdaBindings
+) -> str | None:
+    """找出默认值中的 this 或未被局部声明遮蔽的非静态成员名。
+    Find this or a non-static member name that is not shadowed by a local declaration.
+    """
+    if any(token.kind == "identifier" and token.text == "this" for token in tokens):
+        return "this"
+    return next(
+        (
+            token.text
+            for i, token in enumerate(tokens)
+            if token.kind == "identifier"
+            and token.text in members
+            and bindings.get(token.start) != "local"
+            and (not i or tokens[i - 1].text not in ("::", ".", "->", "template"))
+            and (i + 1 == len(tokens) or tokens[i + 1].text != "::")
+        ),
+        None,
+    )
+
+
 def _field_default(entry: ClassEntry, name: str, index: TypeIndex, spelled: str) -> str | None:
     """字段的默认成员初始化，名字已限定；没有时为 None。
     A field's default member initializer with names qualified; None when it has none.
     """
-    text = entry.layout().field_defaults.get(name)
-    return index.qualify_in(text, entry, spelled) if text is not None else None
+    layout = entry.layout()
+    text = layout.field_defaults.get(name)
+    if text is None:
+        return None
+    tokens = code_tokens(text)
+    bindings = lambda_bindings(text, tokens) if any(token.text == "[" for token in tokens) else {}
+    members = {field for field, _, _ in layout.fields} | layout.methods
+    reference = _object_reference(tokens, members, bindings)
+    if reference:
+        raise ConfigError(
+            tr(
+                f"{spelled}::{name}: cannot expand its default member initializer because "
+                f"'{reference}' refers to the object being initialized. Supply an explicit field "
+                f"value or replace the {spelled} mapping with a C++ expression such as {spelled}{{}}.",
+                f"{spelled}::{name}：默认成员初始化器中的 '{reference}' 引用了正在初始化的对象，"
+                f"无法自动展开。请为字段显式赋值，或用 C++ 表达式（如 {spelled}{{}}）替换 {spelled} 的映射。",
+            )
+        )
+    try:
+        return index.qualify_in(text, entry, spelled, bindings=bindings)
+    except UncertainName as error:
+        raise ConfigError(
+            tr(
+                f"{spelled}::{name}: cannot safely qualify '{error}' in the default member "
+                "initializer. Supply an explicit field value or replace the "
+                f"{spelled} mapping with a C++ expression such as {spelled}{{}}.",
+                f"{spelled}::{name}：无法安全地限定默认成员初始化器中的 '{error}'。"
+                f"请为字段显式赋值，或用 C++ 表达式（如 {spelled}{{}}）替换 {spelled} 的映射。",
+            )
+        ) from None
 
 
-def seed_value(default, target: str | None, index: TypeIndex | None, scope: tuple = ()):
+def seed_value(
+    default, target: str | None, index: TypeIndex | None, scope: tuple = (), *, field: bool = False
+):
     """由源码中的默认值得到配置值。
     The configuration value for a default taken from the source.
 
     默认值是 {} 或指定初始化器、类型是索引中的聚合体时，写成完整映射：按顺序列出全部字段，
     每个字段取给出的值或默认成员初始化，都没有时为 {}。类型不在索引中时，按位置的初始化器
-    写成 C++ 代码，其他默认值（工厂函数、常量、转换）原样保留。
+    写成 C++ 代码。嵌套字段的带类型空初始化器及其他默认值（工厂函数、常量、转换）原样保留。
     For a {} or designated default of an aggregate in the index, the value is a complete
     mapping: every field in order, each with the given value or its default member
     initializer, else {}. For a type outside the index, a positional initializer is written
-    as C++ code; any other default (factory calls, constants, casts) is kept as written.
+    as C++ code. A nested field's typed empty initializer and any other default (factory
+    calls, constants, casts) is kept as written.
     """
     if default is None:
         return None
     tree = initializer_tree(default, target) if isinstance(default, str) else default
+    if field and tree == [] and isinstance(default, str) and code_tokens(default)[0].text != "{":
+        return default
     entry = index.resolve(target, scope) if index is not None and target else None
     if (
         entry is not None
@@ -762,12 +817,9 @@ def seed_value(default, target: str | None, index: TypeIndex | None, scope: tupl
         for name, cpp_type, _ in entry.fields():
             field_type = index.qualify_in(cpp_type, entry, spelled)
             value = given[name] if name in given else _field_default(entry, name, index, spelled)
-            if isinstance(value, (dict, list)) or value is None or isinstance(value, str):
-                child = seed_value(
-                    value if value is not None else "{}", field_type, index, entry.path
-                )
-            else:
-                child = value
+            child = seed_value(
+                value if value is not None else "{}", field_type, index, entry.path, field=True
+            )
             result[name] = child if child is not None else "{}"
         return result
     if isinstance(tree, dict):
@@ -1046,6 +1098,20 @@ def sync_config(
         if _sync_item(item, interface, cpp_class, templates, index):
             text = blocks.replace(k, _render_item(item, indent))
             blocks = Blocks(text)
+    if (
+        isinstance(config.config.get("settings"), dict)
+        and "stoppable" not in config.config["settings"]
+    ):
+        data = _load(text)
+        if (
+            isinstance(data, CommentedMap)
+            and isinstance(data.get("settings"), CommentedMap)
+            and "stoppable" not in data["settings"]
+        ):
+            if not data["settings"]:
+                data["settings"].fa.set_block_style()
+            data["settings"]["stoppable"] = "false"
+            text = dump_text(data)
     if text != before:
         config.write(text, check=False)
     # 比较的是实际写入的文本：没有实例改动时文件不写，只是排版不规范也不报改动。
@@ -1163,7 +1229,13 @@ def _sync_mapping(
             value.insert(
                 position,
                 name,
-                seed_value(default if default is not None else "{}", field_type, index, entry.path)
+                seed_value(
+                    default if default is not None else "{}",
+                    field_type,
+                    index,
+                    entry.path,
+                    field=True,
+                )
                 or "{}",
             )
             changed = True
@@ -1301,18 +1373,69 @@ def _request_lines(text: str):
     return lines, key, items, node
 
 
-def add_module(modules_yaml: str | Path, request_text: str) -> None:
+def add_module(
+    modules_yaml: str | Path, request_text: str | None = None, local_path: str | None = None
+) -> str:
     """在 modules.yaml 末尾加一行请求，其余内容不变；没写 ref 时为 @same-or-dev。
     Append one request line to modules.yaml, leaving the rest unchanged; a request
     without a ref gets @same-or-dev.
 
+    Args:
+        request_text: owner/Repo[@ref]。
+            owner/Repo[@ref].
+        local_path: 代替 request_text：本地模块的目录（相对 BSP 根目录，或绝对路径），写成
+            ``path: <目录>``。
+            Instead of request_text: the folder of a local Module (relative to the BSP root,
+            or absolute), written as ``path: <folder>``.
+
+    Returns:
+        添加的模块 id。
+        The id of the added Module.
+
     Raises:
         ConfigError: 已经请求过这个模块，或 modules 是非空的流式列表。
             The Module is already requested, or modules is a non-empty flow list.
+        ValueError: 请求写法不对，owner/Repo 用了保留给本地模块的 owner，或本地模块的目录
+            名不对、缺少主头文件。
+            The request is malformed, owner/Repo uses the owner reserved for local Modules,
+            or the folder of a local Module has the wrong name or no primary header.
     """
     from xrobot.lock import request
+    from xrobot.project import LOCAL_OWNER, is_local, local_folder, module_header
 
-    parsed = request(request_text, canonical=True)
+    if local_path is not None:
+        parsed = request({"path": local_path}, allow_path=True)
+        root = Path(modules_yaml).resolve().parent.parent
+        header = module_header(local_folder(parsed["path"], root))
+        if not header.is_file():
+            raise ValueError(
+                tr(
+                    f"Local Module {parsed['id']} (path: {parsed['path']}) has no "
+                    f"{header.as_posix()}",
+                    f"本地模块 {parsed['id']}（path: {parsed['path']}）缺少 {header.as_posix()}",
+                )
+            )
+        # 一行写完：默认在 80 列折行，续行的缩进会破坏列表。
+        # One line: the default fold at 80 columns would indent the continuation out of the
+        # list.
+        value = yaml.safe_dump(
+            {"path": parsed["path"]},
+            default_flow_style=False,
+            allow_unicode=True,
+            width=float("inf"),
+        ).strip()
+    else:
+        parsed = request(request_text, canonical=True)
+        if is_local(parsed["id"]):
+            raise ValueError(
+                tr(
+                    f"{parsed['id']} uses the owner {LOCAL_OWNER}, which is reserved for local "
+                    "Modules; add a local Module with `xrobot module add --path <folder>`",
+                    f"{parsed['id']} 的 owner {LOCAL_OWNER} 保留给本地模块；本地模块请用 "
+                    "`xrobot module add --path <目录>` 添加",
+                )
+            )
+        value = request_text if "@" in request_text else request_text + "@same-or-dev"
     path = Path(modules_yaml)
     text = (
         path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
@@ -1324,7 +1447,7 @@ def add_module(modules_yaml: str | Path, request_text: str) -> None:
         if isinstance(child, yaml.ScalarNode):
             existing = request(child.value)
         else:
-            existing = request({k.value: v.value for k, v in child.value})
+            existing = request({k.value: v.value for k, v in child.value}, allow_path=True)
         if existing["id"].casefold() == parsed["id"].casefold():
             raise ConfigError(
                 tr(
@@ -1332,7 +1455,6 @@ def add_module(modules_yaml: str | Path, request_text: str) -> None:
                     f"{modules_yaml} 中已经请求了 {parsed['id']}",
                 )
             )
-    value = request_text if "@" in request_text else request_text + "@same-or-dev"
     if key is None:
         lines = [line for line in lines if line.strip()] + ["modules:", "  - " + value]
     elif node.flow_style:
@@ -1352,6 +1474,7 @@ def add_module(modules_yaml: str | Path, request_text: str) -> None:
         end = last.end_mark.line + (1 if last.end_mark.column else 0)
         lines.insert(max(end, last_line + 1), prefix + value)
     atomic_write(path, "\n".join(lines).rstrip("\n") + "\n")
+    return parsed["id"]
 
 
 def remove_module(modules_yaml: str | Path, identity: str) -> None:
@@ -1371,7 +1494,7 @@ def remove_module(modules_yaml: str | Path, identity: str) -> None:
         if isinstance(child, yaml.ScalarNode):
             existing = request(child.value)
         else:
-            existing = request({k.value: v.value for k, v in child.value})
+            existing = request({k.value: v.value for k, v in child.value}, allow_path=True)
         if existing["id"].casefold() != identity.casefold():
             continue
         if node.flow_style:

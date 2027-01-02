@@ -1224,6 +1224,17 @@ void XRobotCompileCheck()
 """,
         )
 
+    def test_probe_rejects_an_object_dependent_default_before_writing(self):
+        self.module(
+            "Foo",
+            "struct Param { int x = 1; int a = [&] { return x; }(); };\n"
+            "class Foo { public: explicit Foo(Param param = {}) {} };",
+        )
+        out = self.tmp / "check.cpp"
+        with self.assertRaisesRegex(ConfigError, r"Param::a.*'x'.*Param\{\}"):
+            generate_compile_check("team/Foo", load_modules(self.project), out)
+        self.assertFalse(out.exists())
+
     def test_library_probe_includes_the_header_and_errors_leave_the_output_alone(self):
         self.module(
             "Lib",
@@ -1269,6 +1280,100 @@ class GeneratedCpp(CxxMixin, BspTestCase):
         )
         self.assertIn(".mode = qux::A", generate(self.project, config))
         self.compile(execute=False)
+
+    def test_seeded_lambda_defaults_do_not_qualify_local_names(self):
+        self.module(
+            "Example",
+            """#include <cassert>
+namespace motor {
+inline constexpr int gain = 3;
+template <int Count>
+struct Param {
+  static constexpr int k = 2;
+  int a = [](int k) { return k + 1; }(k);
+  int b = [](int gain) { return gain * 2; }(gain);
+  int c = [] { int k = 4; return k; }();
+  int d = [k = 4]{ return k; }();
+  int e = [k = k] { return k; }();
+  int f = Count + [](int k) { return k; }(k);
+};
+}
+class Example {
+ public:
+  explicit Example(motor::Param<12> param = {}) {
+    assert(param.a == 3 && param.b == 6 && param.c == 4 && param.d == 4);
+    assert(param.e == 2 && param.f == 14);
+  }
+};""",
+        )
+        config = self.config("modules: []\n")
+        modules = load_modules(self.project)
+        config_edit.add_instance(
+            config,
+            "Example",
+            modules,
+            TypeIndex.for_modules(modules),
+            "example",
+            "User/xrobot.yaml",
+        )
+        yaml = config.read_text(encoding="utf-8")
+        self.assertIn("[k = motor::Param<12>::k] { return k; }()", yaml)
+        self.assertIn("12 + [](int k) { return k; }(motor::Param<12>::k)", yaml)
+        generate(self.project, config)
+        self.compile()
+
+    def test_seeded_defaults_preserve_qualified_template_members(self):
+        self.module(
+            "Example",
+            """#include <cassert>
+template <class T> struct Holder {
+  template <class U> static constexpr int Inner = 5;
+};
+template <class T> struct Param {
+  struct Inner {};
+  int n = Holder<T>::template Inner<int>;
+};
+template <class Inner> struct TemplateParam {
+  int n = Holder<Inner>::template Inner<int>;
+};
+class Example {
+ public:
+  explicit Example(Param<int> p = {}, TemplateParam<long> q = {}) {
+    assert(p.n == 5 && q.n == 5);
+  }
+};""",
+        )
+        config = self.config("modules: []\n")
+        modules = load_modules(self.project)
+        config_edit.add_instance(
+            config,
+            "Example",
+            modules,
+            TypeIndex.for_modules(modules),
+            "example",
+            "User/xrobot.yaml",
+        )
+        yaml = config.read_text(encoding="utf-8")
+        self.assertIn("Holder<int>::template Inner<int>", yaml)
+        self.assertIn("Holder<long>::template Inner<int>", yaml)
+        generate(self.project, config)
+        self.compile()
+
+    def test_compile_check_accepts_prefixed_friend_and_typed_empty_nested_default(self):
+        self.module(
+            "Example",
+            "namespace motor { constexpr int helper(int); "
+            "struct Inner { int x = 1; int y = x; }; "
+            "struct Outer { Inner inner = Inner{}; "
+            "constexpr friend int helper(int v) { return v * 2; } int n = helper(3); }; } "
+            "class Example { public: explicit Example(motor::Outer param = {}) { (void)param; } };",
+        )
+        source = self.root / "User" / "probe.cpp"
+        modules = load_modules(self.project)
+        code = generate_compile_check("team/Example", modules, source)
+        self.assertIn(".inner = motor::Inner{}", code)
+        self.assertIn(".n = motor::helper(3)", code)
+        self.compile(source, execute=False)
 
     def test_static_config_lifetime_nested_values_and_pointer_binding(self):
         self.module(
@@ -2062,3 +2167,198 @@ class CallerDefinedNames(TestCase):
         self.assertEqual(
             names & {"Count", "Local", "*", "Alias", "Speed", "Buffer", "T", "Size"}, set()
         )
+
+
+class StoppableMainTest(CxxMixin, GenerationTestCase):
+    """settings.stoppable: true 生成可退出主循环、静态对齐存储与显式逆序析构。
+    settings.stoppable: true generates a stoppable main loop with static aligned storage
+    and explicit reverse-order destruction.
+    """
+
+    def test_stoppable_generates_static_storage_and_reverse_destroy(self):
+        self.entry(
+            '#include <atomic>\n#include "xrobot_main.hpp"\n'
+            "int main() {\n"
+            "  XR_REGISTER(pin, LibXR::GPIO);\n"
+            "  std::atomic<bool> running{true};\n"
+            "  XROBOT_MAIN(running);\n"
+            "}\n"
+        )
+        header = self.code(led(), settings={"monitor_sleep_ms": "100", "stoppable": "true"})
+        self.assertIn("#include <atomic>", header)
+        self.assertIn("#include <cstdint>", header)
+        self.assertIn("#include <memory>", header)
+        self.assertIn("#include <new>", header)
+        self.assertNotIn("[[noreturn]]", header)
+        self.assertIn("static inline void XRobotMain(", header)
+        self.assertIn("std::atomic<bool>& xrobot_running", header)
+        self.assertNotIn("const std::atomic<bool>& xrobot_running", header)
+        self.assertNotIn("static const Led::Param xr_led_param", header)
+        self.assertIn("alignas(Led) static uint8_t xr_storage_led[sizeof(Led)];", header)
+        self.assertIn("::new (xr_storage_led) Led(pin, xr_led_param, 1.0f);", header)
+        self.assertIn("auto& led = *std::launder(reinterpret_cast<Led*>(xr_storage_led));", header)
+        self.assertIn("while (xrobot_running.load(std::memory_order_acquire))", header)
+        self.assertIn("std::destroy_at(std::addressof(led));", header)
+        self.assertIn(
+            "#define XROBOT_MAIN(xrobot_running) ::XRobotMain(pin, xrobot_running)", header
+        )
+
+    def test_default_remains_noreturn_and_static(self):
+        header = self.code(led(), settings={"monitor_sleep_ms": "100"})
+        self.assertIn("[[noreturn]] static inline void XRobotMain(", header)
+        self.assertIn("static Led led(", header)
+        self.assertIn("for (;;)", header)
+        self.assertIn("#define XROBOT_MAIN() ::XRobotMain(pin)", header)
+
+    def test_stoppable_avoids_running_macro_shadowing_and_uint32_overflow(self):
+        self.entry(
+            '#include <atomic>\n#include "xrobot_main.hpp"\n'
+            "int main() {\n"
+            "  XR_REGISTER(running, LibXR::GPIO);\n"
+            "  std::atomic<bool> keep_running{true};\n"
+            "  XROBOT_MAIN(keep_running);\n"
+            "}\n"
+        )
+        header = self.code(
+            led(gpio="running"),
+            settings={"monitor_sleep_ms": "4294967295", "stoppable": "true"},
+        )
+        self.assertIn(
+            "#define XROBOT_MAIN(xrobot_running) ::XRobotMain(running, xrobot_running)",
+            header,
+        )
+        self.assertNotIn("xrobot_waited += 20", header)
+        self.assertIn("4294967295U - xrobot_waited;", header)
+        self.assertIn("const uint32_t xrobot_step = xrobot_rem < 20U ? xrobot_rem : 20U;", header)
+        self.assertIn("xrobot_waited += xrobot_step;", header)
+
+    def test_entry_xrobot_main_arity_must_match_stoppable_setting(self):
+        with self.assertRaises(ConfigError) as mismatch_true:
+            self.code(led(), settings={"monitor_sleep_ms": "100", "stoppable": "true"})
+        self.assertIn("settings.stoppable true", str(mismatch_true.exception))
+
+        self.entry(
+            '#include <atomic>\n#include "xrobot_main.hpp"\n'
+            "int main() {\n"
+            "  XR_REGISTER(pin, LibXR::GPIO);\n"
+            "  std::atomic<bool> flag{true};\n"
+            "  XROBOT_MAIN(flag);\n"
+            "}\n"
+        )
+        with self.assertRaises(ConfigError) as mismatch_false:
+            self.code(led(), settings={"monitor_sleep_ms": "100"})
+        self.assertIn("settings.stoppable false", str(mismatch_false.exception))
+
+    def test_conditional_xrobot_main_branches_are_accepted(self):
+        self.entry(
+            '#include <atomic>\n#include "xrobot_main.hpp"\n'
+            "int main() {\n"
+            "  XR_REGISTER(pin, LibXR::GPIO);\n"
+            "#ifdef HOST_BUILD\n"
+            "  std::atomic<bool> flag{true};\n"
+            "  XROBOT_MAIN(flag);\n"
+            "#else\n"
+            "  XROBOT_MAIN();\n"
+            "#endif\n"
+            "}\n"
+        )
+        self.assertIn(
+            "#define XROBOT_MAIN(xrobot_running)",
+            self.code(led(), settings={"monitor_sleep_ms": "100", "stoppable": "true"}),
+        )
+        self.assertIn(
+            "#define XROBOT_MAIN()",
+            self.code(led(), settings={"monitor_sleep_ms": "100"}),
+        )
+        self.entry(
+            '#include "xrobot_main.hpp"\n'
+            "int main() {\n"
+            "  XR_REGISTER(pin, LibXR::GPIO);\n"
+            "#ifdef HOST_BUILD\n"
+            "  XROBOT_MAIN(a, b);\n"
+            "#endif\n"
+            "}\n"
+        )
+        with self.assertRaises(ConfigError):
+            self.code(led(), settings={"monitor_sleep_ms": "100", "stoppable": "true"})
+
+    @requires_cxx
+    def test_stoppable_rejects_non_atomic_bool_flag(self):
+        for decl in ("bool running = true;", "volatile sig_atomic_t running = 1;"):
+            with self.subTest(decl=decl):
+                self.entry(
+                    '#include <atomic>\n#include <csignal>\n#include "xrobot_main.hpp"\n'
+                    "int main() {\n"
+                    f"  {decl}\n"
+                    "  XROBOT_MAIN(running);\n"
+                    "}\n"
+                )
+                self.code(settings={"monitor_sleep_ms": "10", "stoppable": "true"})
+                self.compile(expected=False, execute=False)
+
+    @requires_cxx
+    def test_stoppable_exits_destructs_in_reverse_order_and_reenters(self):
+        self.module(
+            "Step",
+            """#include <atomic>
+#include <string>
+class Step {
+ public:
+  Step(std::string& log, std::atomic<bool>& flag, const char* name, int stop_on = 0)
+      : log_(log), flag_(flag), name_(name), stop_on_(stop_on) {
+    log_ += "ctor:" + name_ + ";";
+  }
+  ~Step() { log_ += "dtor:" + name_ + ";"; }
+  void OnMonitor() {
+    ++ticks_;
+    log_ += "mon:" + name_ + ";";
+    if (stop_on_ > 0 && ticks_ >= stop_on_) flag_.store(false);
+  }
+ private:
+  std::string& log_;
+  std::atomic<bool>& flag_;
+  std::string name_;
+  int stop_on_;
+  int ticks_{0};
+};""",
+        )
+        self.entry(
+            '#include <atomic>\n#include <cassert>\n#include <string>\n#include "xrobot_main.hpp"\n'
+            "int main() {\n"
+            "  std::string running;\n"
+            "  std::atomic<bool> keep_running{true};\n"
+            "  XR_REGISTER(running, std::string);\n"
+            "  XR_REGISTER(keep_running, std::atomic<bool>);\n"
+            "  XROBOT_MAIN(keep_running);\n"
+            '  assert(running == "ctor:a;ctor:b;mon:a;mon:b;dtor:b;dtor:a;");\n'
+            "  running.clear();\n"
+            "  keep_running.store(true);\n"
+            "  XROBOT_MAIN(keep_running);\n"
+            '  assert(running == "ctor:a;ctor:b;mon:a;mon:b;dtor:b;dtor:a;");\n'
+            "  return 0;\n"
+            "}\n"
+        )
+        self.code(
+            {
+                "module": "Step",
+                "id": "a",
+                "args": [
+                    {"log": "running"},
+                    {"flag": "keep_running"},
+                    {"name": '"a"'},
+                    {"stop_on": "0"},
+                ],
+            },
+            {
+                "module": "Step",
+                "id": "b",
+                "args": [
+                    {"log": "running"},
+                    {"flag": "keep_running"},
+                    {"name": '"b"'},
+                    {"stop_on": "1"},
+                ],
+            },
+            settings={"monitor_sleep_ms": "4294967295", "stoppable": "true"},
+        )
+        self.compile(execute=True)

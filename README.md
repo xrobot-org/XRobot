@@ -78,10 +78,10 @@ run a different version than expected, and different versions generate different
 `xrobot --version` shows the version in use.
 
 BSP 使用的 XRobot 版本记录在 `Modules/modules.yaml` 的 `xrobot:` 字段中，安装时应与之一致，例如
-`pipx install xrobot==1.0.1`。
+`pipx install xrobot==1.0.2`。
 
 The XRobot version a BSP uses is recorded in the `xrobot:` field of `Modules/modules.yaml`;
-install the same version, e.g. `pipx install xrobot==1.0.1`.
+install the same version, e.g. `pipx install xrobot==1.0.2`.
 
 ---
 
@@ -120,7 +120,7 @@ in `xrobot.lock`. Later runs check out the locked commits, so the same BSP gets 
 Module code on every machine; `xrobot setup --update` upgrades the Modules.
 
 ```yaml
-xrobot: 1.0.1
+xrobot: 1.0.2
 modules:
   - xrobot-org/BMI088@same-or-dev
   - xrobot-org/MadgwickAHRS@same-or-dev
@@ -147,6 +147,35 @@ tags or commits all keep the original context branch: every layer looks for its 
 of that name and falls back to `dev`, and a middle layer's fallback does not change the
 branch the next layer follows.
 
+### 本地模块 / Local Modules
+
+只在一个 BSP 中使用的模块可以直接放在 BSP 的目录里，在 `modules.yaml` 中用 `path:` 指向该目录。
+模块 id 为 `local/<目录名>`，目录结构与普通模块相同。
+
+A Module used by a single BSP can live in a folder of the BSP and be requested in
+`modules.yaml` with `path:` pointing to that folder. Its id is `local/<folder name>`, and the
+folder is laid out like any other Module.
+
+```yaml
+xrobot: 1.0.2
+modules:
+  - xrobot-org/BlinkLED@same-or-dev
+  - path: Modules/local/Heartbeat
+```
+
+```bash
+$ xrobot setup
+Resolved 1 Module commit and 1 local Module
+Checked 1 config; generated User/xrobot_main.hpp for User/xrobot.yaml
+```
+
+本地模块的源码随 BSP 仓库一起提交，`xrobot.lock` 只记录它的路径。BSP 的 `.gitignore` 中有
+`/Modules/*/` 时，在其后加一行 `!/Modules/local/`。
+
+A local Module's sources are committed with the BSP repository, and `xrobot.lock` records
+only its path. When the BSP's `.gitignore` contains `/Modules/*/`, a `!/Modules/local/` line
+follows it.
+
 ---
 
 ## 🧩 从配置到代码 / From Configuration to Code
@@ -165,6 +194,10 @@ modules:
       - blink_cycle: 250
 settings:
   monitor_sleep_ms: 1000
+  # 可选：设 stoppable: true 生成非 [[noreturn]]、静态对齐存储加退出后逆序析构的主循环，
+  # 入口改为 XROBOT_MAIN(running)（running 为 std::atomic<bool>）。
+  # Optional: set stoppable: true to generate a non-[[noreturn]] loop with static aligned
+  # storage and reverse-order destruction on exit, invoked via XROBOT_MAIN(running).
 ```
 
 指针参数的裸名由生成器自动取地址；带引号的 `'&名字'` 仍然接受，按写出的地址传递；可选的依赖不使用时写
@@ -224,7 +257,7 @@ statically in configuration order. The layout follows LibXR's `.clang-format`:
 每个实例前的注释写明模块和 YAML 中的行号；`#line` 指令使实例的每行代码对应到它来自的 YAML 行，编译错误
 因此定位到 YAML 中的那一行，路径相对 BSP 根目录，编辑器可以直接打开。`#line` 只写在编译器自己数出的
 行号对不上的地方，`xrobot gen --no-line-directives` 可以省略它们。传给引用、`std::initializer_list` 或结构体参数的值
-写成紧邻实例之前的 `static const <类型> xr_<实例>_<参数> = {…};`，与实例同为静态存储期。配置或
+写成紧邻实例之前的 `static const <类型> xr_<实例>_<参数> = {…};`，与实例同为静态存储期（设 `settings.stoppable: true` 时改为函数局部自动存储期，每次重入 `XRobotMain` 重新求值，而模块实例仍驻留在静态对齐字节数组中并在退出循环后逆序析构）。配置或
 模块修改后若未重新生成，构建会中止，并提示需要执行的命令：
 
 A comment before each instance names its Module and the line of the YAML. The `#line`
@@ -233,7 +266,10 @@ error refers to that line, with a path relative to the BSP root that an editor o
 A `#line` is written only where the line the compiler counts by itself would differ (`xrobot gen
 --no-line-directives` leaves the directives out). Values for reference, `std::initializer_list`
 and struct parameters are written as `static const <type> xr_<instance>_<parameter> = {...};`
-right before the instance and, like the instance, have static storage duration. If a
+right before the instance and, like the instance, have static storage duration (with
+`settings.stoppable: true`, parameter temporaries use automatic storage duration so re-entry
+re-evaluates them while module instances remain in static aligned storage and destruct in
+reverse order on exit). If a
 configuration or Module has changed without regenerating the code, the build stops and
 reports the command to run:
 
@@ -292,6 +328,23 @@ class BMI088
 };
 ```
 
+自动展开参数时，字段的默认值必须独立于同一对象的非静态成员。`instance add`、`sync` 补字段和
+`check-module` 遇到未限定的字段或非静态成员函数引用会报错，Lambda 捕获和函数体中的同类引用也适用。
+Lambda 中需要补限定或替换模板实参的名字，如果绑定无法确认，也会报错。模块作者可以使用独立的常量作为默认值。
+嵌套字段的带类型空初始化器（如 `Inner{}`）保留为 C++ 表达式。
+手写配置时，可以显式填写字段，也可以用 C++ 表达式替换对应的映射，例如 `param: Param{}`
+或嵌套字段 `inner: Inner{}`。
+
+When XRobot expands a parameter, the field defaults must be independent of the object's
+non-static members. `instance add`, `sync` when filling fields, and `check-module` report
+unqualified references to fields or non-static member functions, including references in lambda
+captures and bodies. They also report lambda names whose binding cannot be confirmed before
+adding a qualifier or substituting a template argument. Module authors can use independent
+constants as defaults. A typed empty
+initializer such as `Inner{}` for a nested field is kept as a C++ expression. In a handwritten
+configuration, supply explicit field values or replace the corresponding mapping with a C++
+expression, for example `param: Param{}` or a nested `inner: Inner{}`.
+
 `xrobot new-module` 可生成新模块的骨架，包括头文件、`CMakeLists.txt`、README 和 CI 配置。各模块的 CI
 均调用本仓库的 `.github/workflows/module-ci.yml`。
 
@@ -299,10 +352,9 @@ class BMI088
 and CI configuration. The CI of every Module calls `.github/workflows/module-ci.yml` in this
 repository.
 
-STM32 BSP 的 CI 调用 `.github/workflows/bsp-stm32-ci.yml`，BSP 只需写出工程名和要构建的配置：
+各平台 BSP 的 CI 分别调用本仓库对应的共享工作流（STM32 用 `.github/workflows/bsp-stm32-ci.yml`，MSPM0 用 `.github/workflows/bsp-mspm0-ci.yml`，HPM 用 `.github/workflows/bsp-hpm-ci.yml`），BSP 在配置中写出工程名和要构建的配置（以 STM32 为例）：
 
-The CI of an STM32 BSP calls `.github/workflows/bsp-stm32-ci.yml`, and the BSP only names its
-project and the configurations to build:
+The CI of each platform BSP calls its shared workflow in this repository (`.github/workflows/bsp-stm32-ci.yml` for STM32, `.github/workflows/bsp-mspm0-ci.yml` for MSPM0, and `.github/workflows/bsp-hpm-ci.yml` for HPM), and the BSP only names its project and the configurations to build (STM32 example):
 
 ```yaml
 name: build
@@ -340,12 +392,12 @@ checks, the optional inputs and the published files are described in
 | --- | --- | --- |
 | `xrobot init` | 创建 BSP 文件（含 `.gitignore` 和 `.gitattributes` 条目） | Create the BSP files, with `.gitignore` and `.gitattributes` entries |
 | `xrobot setup` | 拉取模块，检查所有配置，生成主函数 | Fetch Modules, check all configurations, generate the main function |
-| `xrobot setup --leave-local <模块...> [-f]` | 把点名的模块移到解析出的提交；未推送的本地提交保留在原分支或 reflog 中（会先打印）；-f 丢弃需要移动的点名模块的未提交修改（已跟踪的修改和未跟踪的文件，保留被忽略的文件），只作用于点名的模块 | Move the named Modules to their resolved commits; their unpushed local commits stay on the original branch or in the reflog (printed first); -f discards the uncommitted changes of the named Modules that have to move (tracked modifications and untracked files, ignored files are kept) and affects only the named Modules |
+| `xrobot setup --leave-local <模块...> [-f]` | 把点名模块切回锁定提交并保留原本地提交（`-f` 丢弃其未提交修改） | Switch named Modules to locked commits while keeping local commits (`-f` discards uncommitted edits) |
 | `xrobot gen [-c CONFIG] [--no-line-directives]` | 生成主函数，可切换配置，可省略 `#line` | Generate the main function, optionally for another configuration, optionally without `#line` |
 | `xrobot sync` | 按默认值补入模块新增的字段和参数，删除已移除的参数 | Add new fields and parameters with defaults and drop removed ones |
 | `xrobot format [--check]` | 整理配置格式 | Format the configurations |
 | `xrobot instance add\|set\|remove\|rename` | 编辑实例 | Edit instances |
-| `xrobot module add\|remove\|show` | 增删模块，查看模块接口 | Add or remove Modules, show a Module's interface |
+| `xrobot module add\|remove\|show` | 增删模块（`--path` 添加本地模块），查看模块接口 | Add or remove Modules (`--path` adds a local Module), show a Module's interface |
 | `xrobot new-module NAME` | 新建模块 | Create a Module |
 | `xrobot check-module MODULE` | 生成模块 CI 用的编译检查 | Write the compile check used by Module CI |
 | `xrobot source ...` | 查询和编辑源 | Query and edit sources |
@@ -368,5 +420,7 @@ python -m unittest discover -s tests -v
 
 - [GitHub Repository](https://github.com/xrobot-org/XRobot)
 - [Documentation](https://xrobot.work)
+- [介绍视频 / Introduction Video (Bilibili)](https://www.bilibili.com/video/BV1BzWS6AEDb/)
+- [介绍视频 / Introduction Video (YouTube)](https://www.youtube.com/watch?v=-JPeltB-Vt0)
 - [Issue Tracker](https://github.com/xrobot-org/XRobot/issues)
 - [发版 / Releases](https://github.com/xrobot-org/XRobot/blob/master/RELEASE.md)
